@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.7
+
+- Fixed black-screen TV reboots on Android TV devices (e.g. Sony Android 8.0) when switching between HDMI set-top box input and AirPlay screen mirroring, via 500ms foreground/surface/focus hardware handoff gating, bounded 4 MB keyframe-safe frame buffering, AudioFocus + Oboe `Usage::Media` alignment, and ANR-safe 500ms synchronous teardown on player pause.
+- Fixed false "Pop up when a cast starts" (`SYSTEM_ALERT_WINDOW`) warnings on Android 9 and below (where background Activity launches do not require overlay permission), and added safe `resolveActivity` checks with an ADB fallback toast when overlay settings screens are missing.
+- Merged the Feedback and Diagnostic Report screens into a single remote-friendly page with inline pagination and empty-state guidance, and added fine-grained AirPlay session/codec/release stage breadcrumbs.
+
 ## 0.2.6
 
 - Native & UxPlay: prevented 32-bit signed negative OOB writes in `DelayTracker::observe()` and re-anchored on underrun; switched `SpscRing`/`TimelineBuffer` flush counters to `uint64_t` (fixes 13.5h wraparound on 32-bit ARM TVs); switched `_video_wait_ready()` to `CLOCK_MONOTONIC` and woke waiters in `nativeStop()` to prevent 10s shutdown ANRs; fixed Oboe AB-BA deadlock and stale error callbacks; bounded `LatencyProbe` and float PCM clamping; hardened JNI callbacks; added UxPlay patch `0010` fixing live HLS refresh stalls, consecutive `/play` UUID reuse, and empty PIN proof UB.
