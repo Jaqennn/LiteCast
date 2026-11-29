@@ -86,8 +86,10 @@
     <string name="lc_action_feedback">反馈</string>
     <string name="lc_feedback_title">反馈问题</string>
     <string name="lc_feedback_back">返回</string>
-    <string name="lc_feedback_body">遇到闪退或投屏失败，可打开「故障记录」，用手机拍下各页，并说明出错前做了什么。</string>
+    <string name="lc_feedback_body">遇到闪退或投屏失败，可用手机拍下本页（如有多页请逐页拍摄），并说明出错前做了什么。</string>
     <string name="lc_feedback_channels">照片可发到 github.com/Jaqennn/LiteCast/issues，也可以在社媒私信轻投作者。</string>
+    <string name="lc_diag_no_records">暂无故障记录</string>
+    <string name="lc_diag_no_records_with_stages">暂无故障记录 · 当前 AirPlay 运行阶段</string>
     <string name="lc_feedback_brand">品牌</string>
     <string name="lc_feedback_model">型号</string>
     <string name="lc_feedback_android">安卓版本</string>

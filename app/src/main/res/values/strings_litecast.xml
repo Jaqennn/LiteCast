@@ -87,8 +87,10 @@
     <string name="lc_action_feedback">Feedback</string>
     <string name="lc_feedback_title">Feedback</string>
     <string name="lc_feedback_back">Back</string>
-    <string name="lc_feedback_body">If LiteCast crashes or casting fails, open Diagnostic report, photograph each page, and tell us what you did before the problem.</string>
+    <string name="lc_feedback_body">If LiteCast crashes or casting fails, photograph each page here and tell us what you did before the problem.</string>
     <string name="lc_feedback_channels">Attach the photos at github.com/Jaqennn/LiteCast/issues or send them to the LiteCast author in a private message on social media.</string>
+    <string name="lc_diag_no_records">No diagnostic records</string>
+    <string name="lc_diag_no_records_with_stages">No diagnostic records · Current AirPlay stages</string>
     <string name="lc_feedback_brand">Brand</string>
     <string name="lc_feedback_model">Model</string>
     <string name="lc_feedback_android">Android</string>

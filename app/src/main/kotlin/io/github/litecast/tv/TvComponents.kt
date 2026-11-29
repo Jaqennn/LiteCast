@@ -52,10 +52,10 @@ import kotlinx.coroutines.flow.StateFlow
  * the focused state is the only decoration (no ripple on a TV).
  */
 @Composable
-fun Modifier.tvClickable(onClick: () -> Unit, onFocus: (Boolean) -> Unit = {}): Modifier =
+fun Modifier.tvClickable(onClick: () -> Unit, enabled: Boolean = true, onFocus: (Boolean) -> Unit = {}): Modifier =
     this
-        .onFocusChanged { onFocus(it.isFocused) }
-        .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null, onClick = onClick)
+        .onFocusChanged { onFocus(enabled && it.isFocused) }
+        .clickable(enabled = enabled, interactionSource = remember { MutableInteractionSource() }, indication = null, onClick = onClick)
 
 @Composable
 fun PillButton(
@@ -63,24 +63,31 @@ fun PillButton(
     icon: ImageVector? = null,
     modifier: Modifier = Modifier,
     emphasized: Boolean = false,
+    enabled: Boolean = true,
     onClick: () -> Unit,
 ) {
     var focused by remember { mutableStateOf(false) }
     val bg by animateColorAsState(
         when {
+            !enabled -> Tv.Surface
             focused -> Tv.Accent
             emphasized -> Tv.AccentSoft
             else -> Tv.SurfaceRaised
         }, label = "pillBg"
     )
-    val fg = if (focused) Color(0xFF04140E) else if (emphasized) Tv.Accent else Tv.TextPrimary
-    val scale by animateFloatAsState(if (focused) 1.05f else 1f, label = "pillScale")
+    val fg = when {
+        !enabled -> Tv.TextTertiary
+        focused -> Color(0xFF04140E)
+        emphasized -> Tv.Accent
+        else -> Tv.TextPrimary
+    }
+    val scale by animateFloatAsState(if (enabled && focused) 1.05f else 1f, label = "pillScale")
     Row(
         modifier = modifier
             .scale(scale)
             .clip(RoundedCornerShape(50))
             .background(bg)
-            .tvClickable(onClick) { focused = it }
+            .tvClickable(onClick = onClick, enabled = enabled) { focused = it }
             .padding(horizontal = 22.dp, vertical = 11.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
