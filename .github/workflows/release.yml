@@ -1,8 +1,9 @@
 name: Release
 
 # Builds, signs and publishes LiteCast.apk for the versionName in app/build.gradle.kts, with the
-# notes in docs/release-notes/<version>.md. Started by hand (Actions → Release → Run workflow)
-# or after a release: commit on main passes the complete Build workflow. The signing key exists only in this repository's encrypted secrets
+# matching Chinese section extracted automatically from CHANGELOG.md. Started by hand
+# (Actions → Release → Run workflow) or after a release: commit on main passes the complete Build workflow.
+# The signing key exists only in this repository's encrypted secrets
 # (KEYSTORE_BASE64, KEYSTORE_PASSWORD, KEY_ALIAS, KEY_PASSWORD); see README → 从源码构建.
 on:
   workflow_run:
@@ -54,16 +55,14 @@ jobs:
           DRY_RUN: ${{ inputs.dry_run }}
         run: |
           version=$(sed -n 's/.*versionName = "\(.*\)".*/\1/p' app/build.gradle.kts)
+          version_code=$(sed -n 's/.*versionCode = \([0-9][0-9]*\).*/\1/p' app/build.gradle.kts)
           echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "version_code=$version_code" >> "$GITHUB_OUTPUT"
           echo "tag=v$version" >> "$GITHUB_OUTPUT"
-          echo "notes=docs/release-notes/$version.md" >> "$GITHUB_OUTPUT"
+          python3 tools/extract_changelog.py CHANGELOG.md "$version" "$version_code" --repo "$GITHUB_REPOSITORY" --output "$RUNNER_TEMP/release-notes.md"
           if [ "$DRY_RUN" != "true" ]; then
             if git rev-parse -q --verify "refs/tags/v$version" > /dev/null; then
               echo "::error::v$version is already released; raise versionName and versionCode first"
-              exit 1
-            fi
-            if [ ! -f "docs/release-notes/$version.md" ]; then
-              echo "::error::Write the release notes in docs/release-notes/$version.md first"
               exit 1
             fi
           fi
@@ -116,10 +115,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.meta.outputs.tag }}
           VERSION: ${{ steps.meta.outputs.version }}
-          NOTES: ${{ steps.meta.outputs.notes }}
         run: |
           {
-            cat "$NOTES"
+            cat "$RUNNER_TEMP/release-notes.md"
             echo
             echo "SHA-256（LiteCast.apk）：\`$(cat LiteCast.apk.sha256)\`"
           } > body.md

@@ -1,99 +1,130 @@
-# Changelog
+# 更新日志（Changelog）
+
+本文件作为轻投（LiteCast）发版与机型适配记录的唯一中文维护源。`.github/workflows/release.yml` 在正式发版时会自动读取对应 `## <版本号>` 段落作为 GitHub Release 正文。
+
+> **维护规范**：每次发版前，请在下方顶部新增 `## <版本号>` 段落，并按「**问题现象** / **涉及机型与系统** / **解决方式**」的结构写明核心修复与实机验证情况，持续沉淀各品牌电视的兼容经验。
 
 ## 0.2.7
 
-- Fixed black-screen TV reboots on Android TV devices (e.g. Sony Android 8.0) when switching between HDMI set-top box input and AirPlay screen mirroring, via 500ms foreground/surface/focus hardware handoff gating, bounded 4 MB keyframe-safe frame buffering, AudioFocus + Oboe `Usage::Media` alignment, and ANR-safe 500ms synchronous teardown on player pause.
-- Fixed false "Pop up when a cast starts" (`SYSTEM_ALERT_WINDOW`) warnings on Android 9 and below (where background Activity launches do not require overlay permission), and added safe `resolveActivity` checks with an ADB fallback toast when overlay settings screens are missing.
-- Merged the Feedback and Diagnostic Report screens into a single remote-friendly page with inline pagination and empty-state guidance, and added fine-grained AirPlay session/codec/release stage breadcrumbs.
+### 1. 修复机顶盒（HDMI）与 AirPlay 镜像互相切换时黑屏重启
+
+- **问题现象**：停留在轻投首页发起镜像时画面和声音完全正常，但在观看机顶盒 HDMI 画面时由手机发起 AirPlay 镜像拉起轻投，或在镜像播放中按遥控器切回机顶盒 HDMI 时，电视黑屏并触发系统看门狗整机重启（关闭 H.265、降至 720p 仍必现，故障记录精确中断在第二次 `request.setup` 之后）。
+- **涉及机型与系统**：索尼 Sony BRAVIA 4K GB ATV3（联发科 MTK，32 位 `armeabi-v7a`），Android 8.0.0 / API 26（`BRAVIA_ATV3_4K_CN`），已由原反馈用户实机复测通过。
+- **解决方式**：
+  - **AudioFocus 与音频通道对齐**：投屏启动前申请独占媒体音频焦点 `AUDIOFOCUS_GAIN`（`USAGE_MEDIA`），并将 Oboe 低延迟输出从 `Usage::Game` 对齐为 `Usage::Media`，促使电视 HDMI `TvInputService` 主动交出底层音视频通道；仅响应永久失焦 `AUDIOFOCUS_LOSS`，避免系统提示音等临时失焦误断投屏。
+  - **500ms 硬件退场门控**：后台收到镜像会话时先拉起 `PlayerActivity`，不阻塞 RTSP 握手回包且不提前创建 `MediaCodec`/Oboe；待 `onResume()` + `surfaceCreated()` + `onWindowFocusChanged(true)` 全部就绪并等待 500ms 硬件退场缓冲后再初始化解码与音频输出；缓冲期音频包在 Native 层安全丢弃不积压，视频帧在 4 MB 上限内保留完整 `SPS/PPS + IDR` 关键帧起始（绝不喂入孤立 P 帧）。
+  - **离屏 500ms 防 ANR 同步释放**：离开 `PlayerActivity`（`onUserLeaveHint()` / `onPause()`）时，针对屏幕镜像和视频会话在独立工作线程同步执行停止喂帧 → 释放 `MediaCodec` 与 `VideoPipeline` → 停止 Oboe 并释放音频解码器 → 放弃音频焦点 → 断开 AirPlay 会话，主线程通过 500ms 硬超时保护避免 ANR，同时立即隐藏 `SurfaceView`（`View.GONE`）并关闭播放页（纯 AirPlay 音乐仍允许后台继续播放，由 `AUDIOFOCUS_LOSS` 自动停止）。
+
+### 2. 修复 Android 9 及以下误报「投屏时自动弹出画面」并补齐跳转兜底
+
+- **问题现象**：部分 Android 8.0 电视系统阉割了悬浮窗权限设置页，导致首页长期显示黄色「让投屏自动弹出画面」警告卡片，点击「去开启」及设置页对应开关均无反应。
+- **涉及机型与系统**：索尼 Sony BRAVIA 4K GB ATV3 / Android 8.0.0（及所有 Android 5.0–9 / API 21–28 设备），已实机复测通过。
+- **解决方式**：
+  - Android 后台启动 Activity 限制自 Android 10（API 29）起才生效，将权限校验与首页黄色警告卡片收窄为仅 API ≥ 29 显示；Android 9 及以下直接视为支持，隐藏警告并在设置页说明无需额外授权。
+  - 为首页与高级设置页的权限跳转补齐 `<queries>` 声明、`resolveActivity` 预检及异常捕获；系统缺失设置页时弹出包含 ADB 授权命令的 Toast 兜底提示。
+
+### 3. 合并「反馈问题」与「故障记录」单页并增强阶段埋点
+
+- **问题现象**：此前从首页「反馈」或设置页「反馈问题」查看故障记录需要多跳一层页面，遥控器操作步骤偏多；且镜像切换故障排查缺少起播与离屏释放阶段埋点。
+- **涉及机型与系统**：全机型通用（Android 5.0+）。
+- **解决方式**：
+  - 将「反馈问题」与「故障记录」合并为单一遥控器友好页面，顶部展示反馈指引与设备基础信息（品牌、型号、安卓版本、轻投版本），下方直接分页展示故障记录并保留「上一页」「下一页」「复制完整记录」「返回」操作；无故障记录时清晰提示「暂无故障记录」。
+  - 补全镜像启动与离屏释放全链路阶段埋点（`mirror.session.start`、`audio.focus.*`、`player.launch`、`surface.ready`、`focus.gained`、`mirror.gate.*`、`codec.init/start/first_frame`、`player.pause.release.*`）。
 
 ## 0.2.6
 
-- Native & UxPlay: prevented 32-bit signed negative OOB writes in `DelayTracker::observe()` and re-anchored on underrun; switched `SpscRing`/`TimelineBuffer` flush counters to `uint64_t` (fixes 13.5h wraparound on 32-bit ARM TVs); switched `_video_wait_ready()` to `CLOCK_MONOTONIC` and woke waiters in `nativeStop()` to prevent 10s shutdown ANRs; fixed Oboe AB-BA deadlock and stale error callbacks; bounded `LatencyProbe` and float PCM clamping; hardened JNI callbacks; added UxPlay patch `0010` fixing live HLS refresh stalls, consecutive `/play` UUID reuse, and empty PIN proof UB.
-- DLNA & Networking: fixed chunked HTTP signed-int overflow OOM, unbounded trailers, GENA subscription race, `Expect: 100-continue`, and `HEAD` 404 body; fixed MP4/fMP4 sniffing misclassification as XML/JSON; bounded XML nesting depth, filtered invalid XML 1.0 control characters, and matched media `<res>` MIME; added `AvTransport` generation `loadId`, `autoPlayArmed`, speed reset to `1.0x`, `Locale.ROOT`, and loopback URI rejection; fixed `DlnaRenderer` offline startup status, `SsdpServer` fallback socket leak, and full IPv6 literal matching in `LanProxyBypass`.
-- Service, Diagnostics & TV UI: preserved native trace breadcrumbs on interrupted startup crashes; cleared stale AirPlay PIN on disconnect, video play, DLNA start, and shutdown; fixed AirPlay music progress jump on pause; fixed AirPlay/DLNA mutual exclusion, main-thread video callback races, atomic connection counting, fixed-volume division by zero, and Android 12+/17+ FGS/local-network permission handling.
-- Renderers & Discovery: fixed static-start black screen on `INFO_OUTPUT_FORMAT_CHANGED`, PTS re-anchoring, software decoder fallback, pre-display GL transform matrix (upside-down first frame), synchronous surface detachment, live stream `C.TIME_UNSET` start position, IPv6 DACP control, bounded `DmapParser` recursion, Wi-Fi-less `NsdServiceManager` startup, and USB mDNS reconnect recovery.
+### 1. Native / UxPlay 底层稳定性与内存安全修复
+
+- **问题现象**：32 位 ARM 电视长时间播放约 13.5 小时后音频环缓计数器回绕错乱；大时钟跳变导致时间轴偏移越界写；关闭服务时偶发 10 秒主线程 ANR 或 Oboe 停流 AB-BA 死锁；Live HLS 单次刷新失败后永久停播；无 `uuid` 的连续 `/play` 误重播上一视频。
+- **涉及机型与系统**：32 位 ARM 电视及全平台 Android 5.0+ 设备。
+- **解决方式**：将 `SpscRing` 与 flush 计数器升级为 `uint64_t`；修复 `DelayTracker::observe()` 截断与 underrun 掩盖重锚；`_video_wait_ready()` 改用 `CLOCK_MONOTONIC` 并在 `nativeStop()` 唤醒；`AudioOutput::stop()` 解锁后再关流并校验流指针；新增 UxPlay 补丁 `0010` 修复 Live HLS 刷新、`/play` URL 去重与空 PIN proof。
+
+### 2. DLNA 与网络层协议健壮性修复
+
+- **问题现象**：部分 MP4/fMP4 被误嗅探为 XML/JSON 而中止播放；切集后播放状态失同步或已停视频被自动拉起；无网络启动时 DLNA 永久卡在「启动中」；异常分块 HTTP 或深层嵌套 XML 存在 OOM / 栈溢出风险。
+- **涉及机型与系统**：全机型（含纯有线无 Wi-Fi 电视、IPv6 局域网及预装乐播占用 1900 端口的电视）。
+- **解决方式**：`MediaProbe` 优先识别二进制容器魔数；`AvTransport` 引入 `loadId` 代际校验与 `autoPlayArmed` 锁内状态，修复 `Speed="1"` 倍速恢复、`Locale.ROOT` 及回环地址拦截；修复分块整数溢出、XML 深度限制、GENA 订阅竞态、SSDP Socket 泄漏及 `LanProxyBypass` 完整 IPv6 匹配。
+
+### 3. AirPlayService、渲染器与 TV 端修复
+
+- **问题现象**：开启配对码后断开连接可能卡死在 PIN 页；暂停 AirPlay 音乐时进度条瞬间回跳 `00:00`；镜像静态首帧偶发黑屏或首帧画面倒置；固定音量电视出现除零崩溃；Android 12+/17+ 后台粘性重启或本地网络权限弹窗存在竞态。
+- **涉及机型与系统**：全机型，覆盖固定音量电视、Android 12+ 与 Android 17+。
+- **解决方式**：断连/切源/关闭时统一清理 `_lastPin`；暂停前锁定推算进度；修复 `VideoRenderer.drainOutput()` 处理 `INFO_OUTPUT_FORMAT_CHANGED` 提前退出、补齐预显示 GL 纹理变换矩阵与 `surfaceDestroyed` 同步解绑；直播流改用 `C.TIME_UNSET` 起播；完善 AirPlay/DLNA 互斥与原子连接计数。
 
 ## 0.2.5
 
-- Fixed the player crash when a receiver disconnects while Compose still holds an active playback flag. Receiver changes now replace the remembered session, nullable collectors reset immediately and media views require a live service.
-- Preserve an actual crash's ID and timestamp when adding native breadcrumbs, so retry/view acknowledgements survive later starts. Informational previous-process breadcrumbs remain available through Feedback and do not automatically open the diagnostic page.
-- Added frame-by-frame flow ownership checks, real video-player unbind/rebind regression and cross-process crash acknowledgement checks on API 21/22/23/31.
+### 1. 修复播放器服务解绑生命周期空指针崩溃
+
+- **问题现象**：待机、恢复或界面切换时播放器闪退，故障记录显示 Java 空指针异常（混淆栈顶 `c71.u` 第 576 行，播放器进入视频界面前对空服务对象强制解引用）。
+- **涉及机型与系统**：索尼 BRAVIA 4K VH2 / Android 12（0.2.2 故障记录反馈）。
+- **解决方式**：服务断开或切换状态流时首帧立即重置为默认状态；为每个服务实例隔离播放器 UI 状态并在重绑时重建；视频、镜像、音乐界面均先校验服务对象存在，移除强制非空解引用。
+
+### 2. 故障记录去重与非崩溃阶段记录优化
+
+- **问题现象**：补充底层面包屑轨迹时会覆盖原崩溃编号与时间，导致已查看/已重试状态失效；普通进程退出留下的阶段记录会自动弹出诊断页打扰用户。
+- **涉及机型与系统**：全机型（Android 5.0+）。
+- **解决方式**：追加底层阶段轨迹时保留原崩溃的 ID 与时间戳；普通上次运行阶段仅保留在反馈/故障记录中供手动查看，不再自动弹出。
 
 ## 0.2.4
 
-- Default AirPlay and DLNA names are now simply “轻投”, without TV brand/model prefixes. Upgrade recognises old generated names and preserves custom names and receiver settings.
-- Rename supports the keyboard Done action, an explicit remote Down → Save focus path and visible focused buttons. Blank names cannot be saved; Restore default name saves “轻投” directly.
-- Added migration and remote/IME rename regression coverage; use Maven Central's canonical endpoint for Robolectric test dependencies.
+### 1. 默认名称统一为「轻投」与遥控器改名修复
+
+- **问题现象**：旧版默认名称带电视品牌/型号前缀较冗长；部分电视遥控器在改名弹窗中难以从输入框移动到保存按钮，或误存空白名称。
+- **涉及机型与系统**：全机型（Android 5.0+）。
+- **解决方式**：AirPlay 与 DLNA 默认名称统一为「轻投」；升级启动自动迁移可识别的旧默认名称并保留已有自定义名称与设置；改名弹窗支持输入法「完成」保存、遥控器下键直达「保存」按钮、新增「恢复为轻投」并禁止空白保存。
 
 ## 0.2.3
 
-- Removed the feedback survey QR code and survey links; focus the diagnostic report button and retain device details and photo feedback guidance.
-- Fixed AirPlay JNI thread ownership, session shutdown and device information data; persist bounded native diagnostic stages.
-- Automatically use software audio decoding on Android 5.0/5.1; flush stale audio on stream changes and retry video decoder startup failures.
-- Added native thread/audio buffer regression checks and AAC-LC/AAC-ELD decoding coverage across API 21/22/23/31.
-- Keep automatic audio buffering enabled. Slow audio recovery after seeking and freezes during some DLNA-to-mirroring transitions remain under investigation.
+### 1. 修复 Android 5.x 旧系统 AirPlay 闪退与音视频切流问题
+
+- **问题现象**：Android 5.1.1 设备上发起 AirPlay 连接后立即闪退或在音频到达约 20 秒后闪退；切换视频时残留上一条视频声音；部分解码器启动偶发失败。
+- **涉及机型与系统**：天猫魔屏 S2 Pro / Android 5.1.1（API 22，YunOS ARM32，Issue #4 实机复测确认不再闪退）。
+- **解决方式**：修复 AirPlay 原生 JNI 线程退出 Detach 与会话释放顺序，补齐 `/info` 所需 DNS-SD TXT 二进制数据；Android 5.0/5.1 自动启用内置 FFmpeg 软件音频解码；实现 AirPlay `FLUSH` 回调清理旧解码状态与排队音频；视频解码器启动失败时自动重试（最多 3 次）。
+
+### 2. 移除反馈页问卷二维码与增强诊断采样
+
+- **问题现象**：旧版反馈页依赖外部问卷二维码，不利于直接收集完整现场信息。
+- **涉及机型与系统**：全机型（Android 5.0+）。
+- **解决方式**：移除腾讯问卷二维码，保留设备信息、故障记录与 GitHub Issue / 社媒私信反馈指引；故障记录新增 AirPlay 连接阶段、音频解码路径、缓冲与解码统计。
 
 ## 0.2.2
 
-- Fixed Android 5.x native startup and added photo-ready diagnostic reports with recovery across process restarts.
+### 1. 修复 Android 5.x 启动闪退并新增本机故障记录
 
-
-- English: the notification now says "LiteCast is running · Receiving AirPlay and DLNA casts"
-  instead of the upstream "AirPlay Server Running", and the auto-start settings say they start
-  both AirPlay and DLNA (the Chinese text says the same)
+- **问题现象**：打开应用约 2–3 秒即闪退，日志显示 `libairplay_native.so` 找不到 `EVP_CIPHER_CTX_reset`（旧系统优先加载了系统同名 `libcrypto.so`）。
+- **涉及机型与系统**：天猫魔屏 S2 Pro / Android 5.1.1（YunOS，Issue #4 定位修复）、乐视 X3-40S / Android 5.0.1（纳入旧系统兼容）；小米电视 3S / Android 6.0（Issue #2 保持独立测试分支）。
+- **解决方式**：将 OpenSSL 静态链接进 AirPlay 原生库并隐藏符号，新增 APK 原生依赖检查；AirPlay 与 DLNA 启动故障隔离；新增支持遥控器翻页与拍照反馈的本机故障记录及崩溃恢复保护。
 
 ## 0.2.1
 
-- A Feedback button on the home screen (and Feedback in Settings) opens a page with the survey's
-  QR code and this TV's brand, model, Android version and LiteCast version, read from the system,
-  so people copy them into the survey instead of looking them up. The survey needs no account and
-  opens in mainland China; the QR code is bundled, nothing is sent from the TV
-- A cast that fails for good now says where to send feedback
+### 1. 新增电视端反馈入口与失败提示
+
+- **问题现象**：用户遇到兼容性问题时难以查找电视型号、系统版本等基础信息。
+- **涉及机型与系统**：全机型（Android 5.0+）。
+- **解决方式**：在首页与设置页增加「反馈」入口展示电视品牌、型号、安卓版本与轻投版本，并在投屏彻底失败时提示反馈路径。
 
 ## 0.2.0
 
-- Runs on Android 5.0 and later (was 6.0), so older TVs and boxes can install it. Compose stays on
-  1.9 and Media3 on 1.8, the last versions that support Android 5; the handful of Android 6.0
-  calls (display mode, decoder frame rates, audio devices, active network, mute, overlay
-  permission) have fallbacks, and the AirPlay music screen's controls no longer need
-  media3-ui-compose-material3
-- On a TV whose built-in casting app holds the DLNA discovery port (乐播 on Sony and many others),
-  LiteCast announces itself every 4 seconds instead of every 20, so phones list it within seconds
-- New release signing key (0.1.x was never published as a download)
-- The release file is always called LiteCast.apk, so the README's download link always gets the
-  newest version
-- Install guide rewritten: what the app solves, what each phone can cast, which Android versions
-  work, which file to download, three ways to install (USB drive, an AI agent, adb) and how to
-  undo; docs/agent.md walks an AI agent through installing and checking it; issue forms for device
-  reports and bugs
+### 1. 最低兼容降至 Android 5.0 并优化乐播共存
+
+- **问题现象**：大量老款安卓电视与盒子停留在 Android 5.x 无法安装；预装乐播投屏占用 DLNA 发现端口时手机搜不到轻投。
+- **涉及机型与系统**：国行索尼 X90J 及 Android 5.0+ 老电视/盒子/投影仪。
+- **解决方式**：最低支持版本从 Android 6.0 降至 Android 5.0，为 Android 6.0+ API 补齐兼容降级；预装投屏占用发现端口时将 SSDP 广播间隔缩短至 4 秒；启用统一正式签名与固定文件名 `LiteCast.apk`。
 
 ## 0.1.1
 
-- The player shows the resolution it is really playing (720P / 1080P / 2K / 4K) next to the
-  DLNA / AirPlay label, so it is clear what quality the app sent
-- A video that has not started after 15 seconds says why that may be; an AirPlay video whose
-  server the TV cannot reach (for example YouTube where it is blocked) says so and suggests
-  screen mirroring, instead of spinning and closing silently
-- A proxy set on the TV's Wi-Fi is no longer used for LAN and localhost addresses (the AirPlay
-  HLS proxy, videos served by phones), so the TV can reach YouTube through a proxy without
-  breaking casting
+### 1. 清晰度角标、加载超时提示与局域网代理绕过
 
-## 0.1.0 — first release
+- **问题现象**：电视 Wi-Fi 设置代理后导致局域网/本机投屏（AirPlay HLS 代理与手机本地视频）失效；境外视频不可达时播放器无限转圈后静默退出。
+- **涉及机型与系统**：全机型（Android 6.0+）。
+- **解决方式**：为局域网与 localhost 地址绕过系统 Wi-Fi 代理；播放器标题旁显示实际解码清晰度角标（720P / 1080P / 2K / 4K）；15 秒未起播或源站不可达时给出清晰中文原因并建议改用屏幕镜像。
 
-Based on jqssun/android-airplay-server `a46cca0` and the DLNA renderer of puppy-store-cast.
+## 0.1.0
 
-- AirPlay (from upstream): screen mirroring (H.264 / H.265), AirPlay video, AirPlay music with
-  cover art, optional PIN
-- DLNA renderer: works with the TV / cast button of video apps; accepts requests with missing or
-  unquoted SOAPAction, any service version, missing optional arguments and chunked bodies;
-  preloads on SetAVTransportURI and starts by itself if the app never sends Play; ignores the
-  stray "seek to 0" some apps send right after starting; recognises HLS served with the wrong
-  type; retries network errors (2 / 5 / 10 s) and reports expired links clearly
-- One player for AirPlay video and DLNA; the newest cast wins
-- TV front end: home screen with the name to pick on the phone, settings, a full-screen player
-  that pops up for a cast and closes itself afterwards; remote-friendly seeking that accelerates
-  while held; Back twice disconnects mirroring
-- Always on: background receiver with sticky restart and start on boot; coexists with a
-  pre-installed casting app (dynamic AirPlay port, own DLNA port, SSDP announce-only fallback);
-  on TVs the wake lock is held only during a cast, so the set still sleeps in standby
-- Chinese and English interface
+### 首个版本
+
+基于 `jqssun/android-airplay-server`（`a46cca0`）与 `puppy-store-cast` DLNA 渲染器构建：
+
+- **AirPlay 接收**：支持屏幕镜像（H.264 / H.265）、AirPlay 视频、带封面的 AirPlay 音乐与可选配对码。
+- **DLNA 渲染**：兼容国内主流视频 App 投屏，容错不规范 SOAP/分块请求，支持 HLS 自动识别、网络重连（2 / 5 / 10 秒）与失效链接提示。
+- **电视端体验**：简洁 TV 首页、全屏自动弹出播放器、遥控器长按加速快进与双击返回断开、开机自启后台常驻及预装投屏共存；支持中英文界面。
