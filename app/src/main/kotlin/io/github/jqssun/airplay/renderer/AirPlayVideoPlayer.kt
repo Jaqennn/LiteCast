@@ -11,13 +11,19 @@ import androidx.media3.common.MediaMetadata
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import androidx.media3.common.Timeline
+import androidx.media3.common.TrackGroup
+import androidx.media3.common.TrackSelectionOverride
+import androidx.media3.common.TrackSelectionParameters
+import androidx.media3.common.Tracks
 import androidx.media3.common.VideoSize
 import androidx.media3.common.PlaybackException
+import androidx.media3.common.text.CueGroup
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import io.github.litecast.net.LanAwareDataSource
+import java.util.Locale
 
 // rate is 0 while buffering; speed is the configured rate regardless of pause state
 // native reads the effective rate, overlay reads playWhenReady + speed + skipSilence
@@ -52,10 +58,13 @@ class AirPlayVideoPlayer(private val context: Context) {
     private var player: ExoPlayer? = null
     private var pendingSurface: Surface? = null
     private var clientGain = 1f
+    private var currentTracks: Tracks = Tracks.EMPTY
 
     var onPlaybackInfo: ((PlaybackSnapshot) -> Unit)? = null
     var onVideoSize: ((width: Int, height: Int, aspect: Float) -> Unit)? = null
     var onTitle: ((String?) -> Unit)? = null
+    var onTracksChanged: ((VideoTracksState) -> Unit)? = null
+    var onCues: ((List<SubtitleCue>) -> Unit)? = null
     var onEnded: (() -> Unit)? = null
     // LiteCast: return true when the error was handled (e.g. retried); otherwise onEnded runs
     var onError: ((PlaybackException) -> Boolean)? = null
@@ -89,6 +98,12 @@ class AirPlayVideoPlayer(private val context: Context) {
             if (width <= 0) return
             onVideoSize?.invoke(width, videoSize.height, width.toFloat() / videoSize.height)
         }
+        override fun onTracksChanged(tracks: Tracks) {
+            _handleTracksChanged(tracks)
+        }
+        override fun onCues(cueGroup: CueGroup) {
+            _handleCues(cueGroup)
+        }
     }
 
     @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
@@ -106,6 +121,7 @@ class AirPlayVideoPlayer(private val context: Context) {
             DefaultMediaSourceFactory(LanAwareDataSource.Factory(DefaultDataSource.Factory(context, http)))
         )
         val p = builder.build().also {
+            _resetTrackSelectionParameters(it)
             it.addListener(_listener)
             pendingSurface?.takeIf { s -> s.isValid }?.let { s -> it.setVideoSurface(s) }
             it.volume = clientGain
@@ -195,14 +211,49 @@ class AirPlayVideoPlayer(private val context: Context) {
         player?.setVideoSurface(null)
     }
 
+    @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+    fun selectAudioTrack(groupIndex: Int, trackIndex: Int) = mainHandler.post {
+        val p = player ?: return@post
+        val group = currentTracks.groups.getOrNull(groupIndex) ?: return@post
+        if (group.type != C.TRACK_TYPE_AUDIO) return@post
+        if (trackIndex !in 0 until group.length || !group.isTrackSupported(trackIndex)) return@post
+        p.trackSelectionParameters = withSelectedAudio(p.trackSelectionParameters, group.mediaTrackGroup, trackIndex)
+    }
+
+    @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+    fun selectSubtitleTrack(groupIndex: Int, trackIndex: Int) = mainHandler.post {
+        val p = player ?: return@post
+        val group = currentTracks.groups.getOrNull(groupIndex) ?: return@post
+        if (group.type != C.TRACK_TYPE_TEXT) return@post
+        if (trackIndex !in 0 until group.length || !group.isTrackSupported(trackIndex)) return@post
+        onCues?.invoke(emptyList())
+        p.trackSelectionParameters = withSelectedSubtitle(p.trackSelectionParameters, group.mediaTrackGroup, trackIndex)
+    }
+
+    @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+    fun disableSubtitles() = mainHandler.post {
+        val p = player ?: return@post
+        onCues?.invoke(emptyList())
+        p.trackSelectionParameters = withDisabledSubtitles(p.trackSelectionParameters)
+        _handleTracksChanged(p.currentTracks)
+    }
+
     fun stop() = mainHandler.post { _stopInternal(reportStopped = true) }
 
     fun stopSync() = _runOnMain { _stopInternal(reportStopped = true) }
 
+    private fun _resetTrackSelectionParameters(p: ExoPlayer) {
+        p.trackSelectionParameters = withResetTrackSelections(p.trackSelectionParameters)
+    }
+
     private fun _stopInternal(reportStopped: Boolean) {
         mainHandler.removeCallbacks(_reportTick)
+        currentTracks = Tracks.EMPTY
+        onTracksChanged?.invoke(VideoTracksState())
+        onCues?.invoke(emptyList())
         player?.let {
             it.removeListener(_listener)
+            runCatching { _resetTrackSelectionParameters(it) }
             it.release()
         }
         player = null
@@ -210,6 +261,96 @@ class AirPlayVideoPlayer(private val context: Context) {
         if (reportStopped) {
             onPlaybackInfo?.invoke(PlaybackSnapshot(0f, -1f, 0f, false, false))
         }
+    }
+
+    @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+    private fun _handleTracksChanged(tracks: Tracks) {
+        currentTracks = tracks
+        val chineseUi = _isChineseUi()
+        val audioItems = ArrayList<MediaTrackItem>()
+        val subtitleItems = ArrayList<MediaTrackItem>()
+        var audioOrdinal = 0
+        var subtitleOrdinal = 0
+
+        tracks.groups.forEachIndexed { groupIndex, group ->
+            when (group.type) {
+                C.TRACK_TYPE_AUDIO -> {
+                    for (trackIndex in 0 until group.length) {
+                        audioOrdinal++
+                        val format = group.getTrackFormat(trackIndex)
+                        audioItems.add(
+                            MediaTrackItem(
+                                groupIndex = groupIndex,
+                                trackIndex = trackIndex,
+                                label = VideoTrackFormatter.formatAudioLabel(
+                                    language = format.language,
+                                    rawLabel = format.label,
+                                    ordinal = audioOrdinal,
+                                    chineseUi = chineseUi,
+                                ),
+                                detail = VideoTrackFormatter.formatAudioDetail(
+                                    mimeType = format.sampleMimeType,
+                                    codecs = format.codecs,
+                                    channelCount = format.channelCount,
+                                ),
+                                selected = group.isTrackSelected(trackIndex),
+                                supported = group.isTrackSupported(trackIndex),
+                            )
+                        )
+                    }
+                }
+                C.TRACK_TYPE_TEXT -> {
+                    for (trackIndex in 0 until group.length) {
+                        subtitleOrdinal++
+                        val format = group.getTrackFormat(trackIndex)
+                        subtitleItems.add(
+                            MediaTrackItem(
+                                groupIndex = groupIndex,
+                                trackIndex = trackIndex,
+                                label = VideoTrackFormatter.formatSubtitleLabel(
+                                    language = format.language,
+                                    rawLabel = format.label,
+                                    ordinal = subtitleOrdinal,
+                                    chineseUi = chineseUi,
+                                ),
+                                detail = VideoTrackFormatter.formatSubtitleDetail(format.sampleMimeType),
+                                selected = group.isTrackSelected(trackIndex),
+                                supported = group.isTrackSupported(trackIndex),
+                            )
+                        )
+                    }
+                }
+            }
+        }
+
+        val subtitlesDisabled = player?.trackSelectionParameters?.disabledTrackTypes?.contains(C.TRACK_TYPE_TEXT) == true
+        onTracksChanged?.invoke(
+            VideoTracksState(
+                audioTracks = audioItems,
+                subtitleTracks = subtitleItems,
+                subtitlesDisabled = subtitlesDisabled,
+            )
+        )
+    }
+
+    @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+    private fun _handleCues(cueGroup: CueGroup) {
+        if (player?.trackSelectionParameters?.disabledTrackTypes?.contains(C.TRACK_TYPE_TEXT) == true) {
+            onCues?.invoke(emptyList())
+            return
+        }
+        val cues = cueGroup.cues.mapNotNull { cue ->
+            val text = cue.text?.toString()?.trim().orEmpty()
+            val bmp = cue.bitmap
+            if (text.isEmpty() && bmp == null) null else SubtitleCue(text = text, bitmap = bmp)
+        }
+        onCues?.invoke(cues)
+    }
+
+    private fun _isChineseUi(): Boolean {
+        val cfg = context.resources.configuration
+        val locale = if (android.os.Build.VERSION.SDK_INT >= 24) cfg.locales[0] else @Suppress("DEPRECATION") cfg.locale
+        return locale?.language?.lowercase(Locale.ROOT) == "zh"
     }
 
     private fun _reportPlaybackInfo() {
@@ -242,5 +383,39 @@ class AirPlayVideoPlayer(private val context: Context) {
     companion object {
         private const val TAG = "AirPlayVideoPlayer"
         private const val REPORT_INTERVAL_MS = 250L
+
+        @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+        internal fun withSelectedAudio(
+            params: TrackSelectionParameters,
+            group: TrackGroup,
+            trackIndex: Int,
+        ): TrackSelectionParameters = params.buildUpon()
+            .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, false)
+            .setOverrideForType(TrackSelectionOverride(group, trackIndex))
+            .build()
+
+        @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+        internal fun withSelectedSubtitle(
+            params: TrackSelectionParameters,
+            group: TrackGroup,
+            trackIndex: Int,
+        ): TrackSelectionParameters = params.buildUpon()
+            .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+            .setOverrideForType(TrackSelectionOverride(group, trackIndex))
+            .build()
+
+        internal fun withDisabledSubtitles(params: TrackSelectionParameters): TrackSelectionParameters =
+            params.buildUpon()
+                .clearOverridesOfType(C.TRACK_TYPE_TEXT)
+                .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+                .build()
+
+        internal fun withResetTrackSelections(params: TrackSelectionParameters): TrackSelectionParameters =
+            params.buildUpon()
+                .clearOverridesOfType(C.TRACK_TYPE_AUDIO)
+                .clearOverridesOfType(C.TRACK_TYPE_TEXT)
+                .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, false)
+                .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+                .build()
     }
 }

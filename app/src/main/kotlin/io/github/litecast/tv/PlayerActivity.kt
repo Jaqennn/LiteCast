@@ -16,10 +16,12 @@ import androidx.lifecycle.Lifecycle
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -30,13 +32,17 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
@@ -69,6 +75,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -77,6 +84,9 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import io.github.jqssun.airplay.R
 import io.github.jqssun.airplay.audio.TrackInfo
+import io.github.jqssun.airplay.renderer.MediaTrackItem
+import io.github.jqssun.airplay.renderer.SubtitleCue
+import io.github.jqssun.airplay.renderer.VideoTracksState
 import io.github.jqssun.airplay.service.AirPlayService
 import io.github.jqssun.airplay.service.VideoPlaybackInfo
 import io.github.jqssun.airplay.ui.VideoSurfaceView
@@ -259,15 +269,27 @@ private fun VideoView(
     val errorFatal = svc.videoErrorFatal.collectOr(false)
     val sequence = svc.videoPlaySeq.collectOr(0L)
     val size = svc.videoPlaybackSize.collectOr(null)
+    val tracks = svc.videoTracks.collectOr(VideoTracksState())
+    val cues = svc.videoCues.collectOr(emptyList())
 
     var overlayUntil by remember { mutableLongStateOf(0L) }
     var now by remember { mutableLongStateOf(SystemClock.elapsedRealtime()) }
     var seekTarget by remember { mutableStateOf<Long?>(null) }
     var lastSeekAt by remember { mutableLongStateOf(0L) }
+    var trackMenuOpen by remember { mutableStateOf(false) }
+    var suppressDownKeyUp by remember { mutableStateOf(false) }
+    var suppressMenuKeyUp by remember { mutableStateOf(false) }
     val focus = remember { FocusRequester() }
 
     fun showOverlay(ms: Long = 4000) { overlayUntil = SystemClock.elapsedRealtime() + ms }
-    LaunchedEffect(sequence) { showOverlay(5000); seekTarget = null }
+    LaunchedEffect(sequence) {
+        showOverlay(5000)
+        seekTarget = null
+        trackMenuOpen = false
+    }
+    LaunchedEffect(tracks.hasSelectableMenu, error) {
+        if (!tracks.hasSelectableMenu || error != null) trackMenuOpen = false
+    }
     LaunchedEffect(Unit) {
         while (true) {
             now = SystemClock.elapsedRealtime()
@@ -275,11 +297,14 @@ private fun VideoView(
             delay(200)
         }
     }
-    val overlayVisible = now < overlayUntil || !info.playing || error != null || seekTarget != null
+    val overlayVisible = !trackMenuOpen && (now < overlayUntil || !info.playing || error != null || seekTarget != null)
 
     BackHandler {
-        if (overlayVisible && info.playing && error == null) overlayUntil = 0L
-        else { svc.stopVideoPlayback(); onFinish() }
+        when {
+            trackMenuOpen -> trackMenuOpen = false
+            overlayVisible && info.playing && error == null -> overlayUntil = 0L
+            else -> { svc.stopVideoPlayback(); onFinish() }
+        }
     }
 
     fun seekBy(delta: Long) {
@@ -299,7 +324,38 @@ private fun VideoView(
             .focusable()
             .onPreviewKeyEvent { event ->
                 val native = event.nativeKeyEvent
+                if (event.type == KeyEventType.KeyUp) {
+                    when (native.keyCode) {
+                        KeyEvent.KEYCODE_DPAD_DOWN -> if (suppressDownKeyUp) {
+                            suppressDownKeyUp = false
+                            return@onPreviewKeyEvent true
+                        }
+                        KeyEvent.KEYCODE_MENU -> if (suppressMenuKeyUp) {
+                            suppressMenuKeyUp = false
+                            return@onPreviewKeyEvent true
+                        }
+                    }
+                    return@onPreviewKeyEvent false
+                }
                 if (event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                if (trackMenuOpen) {
+                    return@onPreviewKeyEvent when (native.keyCode) {
+                        KeyEvent.KEYCODE_MENU -> {
+                            if (native.repeatCount == 0) {
+                                trackMenuOpen = false
+                                suppressMenuKeyUp = true
+                            }
+                            true
+                        }
+                        KeyEvent.KEYCODE_MEDIA_STOP -> {
+                            trackMenuOpen = false
+                            svc.stopVideoPlayback()
+                            onFinish()
+                            true
+                        }
+                        else -> false
+                    }
+                }
                 when (native.keyCode) {
                     KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_DPAD_RIGHT,
                     KeyEvent.KEYCODE_MEDIA_REWIND, KeyEvent.KEYCODE_MEDIA_FAST_FORWARD -> {
@@ -318,7 +374,20 @@ private fun VideoView(
                     KeyEvent.KEYCODE_MEDIA_PLAY -> { svc.setVideoPlaying(true); showOverlay(); true }
                     KeyEvent.KEYCODE_MEDIA_PAUSE -> { svc.setVideoPlaying(false); showOverlay(); true }
                     KeyEvent.KEYCODE_MEDIA_STOP -> { svc.stopVideoPlayback(); onFinish(); true }
-                    KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_DPAD_DOWN, KeyEvent.KEYCODE_MENU, KeyEvent.KEYCODE_INFO -> { showOverlay(); true }
+                    KeyEvent.KEYCODE_DPAD_DOWN, KeyEvent.KEYCODE_MENU -> {
+                        if (tracks.hasSelectableMenu && error == null) {
+                            if (native.repeatCount == 0) {
+                                trackMenuOpen = true
+                                overlayUntil = 0L
+                                if (native.keyCode == KeyEvent.KEYCODE_DPAD_DOWN) suppressDownKeyUp = true
+                                else suppressMenuKeyUp = true
+                            }
+                        } else {
+                            showOverlay()
+                        }
+                        true
+                    }
+                    KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_INFO -> { showOverlay(); true }
                     else -> false
                 }
             },
@@ -330,6 +399,14 @@ private fun VideoView(
                 onSurfaceDestroyed = { svc.clearVideoPlaybackSurface(it) },
                 aspectRatio = aspect,
                 onSurfaceView = onSurfaceView,
+            )
+        }
+
+        if (cues.isNotEmpty() && error == null) {
+            SubtitleOverlay(
+                cues = cues,
+                bottomPaddingDp = if (overlayVisible) 136 else 44,
+                modifier = Modifier.align(Alignment.BottomCenter),
             )
         }
 
@@ -346,10 +423,22 @@ private fun VideoView(
                 info = info,
                 seekTarget = seekTarget,
                 quality = size?.let { (w, h) -> qualityLabel(w, h) },
+                hasTrackMenu = tracks.hasSelectableMenu,
+            )
+        }
+
+        if (trackMenuOpen && error == null) {
+            TrackSelectionOverlay(
+                tracks = tracks,
+                onSelectAudio = { svc.selectVideoAudioTrack(it.groupIndex, it.trackIndex) },
+                onSelectSubtitle = { svc.selectVideoSubtitleTrack(it.groupIndex, it.trackIndex) },
+                onDisableSubtitles = { svc.disableVideoSubtitles() },
             )
         }
     }
-    LaunchedEffect(Unit) { runCatching { focus.requestFocus() } }
+    LaunchedEffect(trackMenuOpen) {
+        if (!trackMenuOpen) runCatching { focus.requestFocus() }
+    }
 }
 
 /** 10 s per press; holding accelerates to 20/30/40/60 s per step, like a TV remote should. */
@@ -379,7 +468,14 @@ internal fun qualityLabel(width: Int, height: Int): String? {
 }
 
 @Composable
-internal fun VideoOverlay(title: String, source: String, info: VideoPlaybackInfo, seekTarget: Long?, quality: String? = null) {
+internal fun VideoOverlay(
+    title: String,
+    source: String,
+    info: VideoPlaybackInfo,
+    seekTarget: Long?,
+    quality: String? = null,
+    hasTrackMenu: Boolean = false,
+) {
     Box(Modifier.fillMaxSize()) {
         // top: title
         Box(
@@ -434,9 +530,233 @@ internal fun VideoOverlay(title: String, source: String, info: VideoPlaybackInfo
                 listOfNotNull(
                     if (info.seekable) KEY_LEFT_RIGHT to stringResource(R.string.lc_key_seek) else null,
                     stringResource(R.string.lc_key_ok) to stringResource(R.string.lc_key_pause),
+                    if (hasTrackMenu) stringResource(R.string.lc_key_tracks_menu) to stringResource(R.string.lc_key_audio_subtitles) else null,
                     stringResource(R.string.lc_key_back) to stringResource(R.string.lc_key_exit),
                 )
             )
+        }
+    }
+}
+
+@Composable
+internal fun SubtitleOverlay(
+    cues: List<SubtitleCue>,
+    bottomPaddingDp: Int = 44,
+    modifier: Modifier = Modifier,
+) {
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(start = 64.dp, end = 64.dp, bottom = bottomPaddingDp.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        for (cue in cues) {
+            val bmp = cue.bitmap
+            if (bmp != null) {
+                Image(
+                    bitmap = bmp.asImageBitmap(),
+                    contentDescription = null,
+                    contentScale = ContentScale.Fit,
+                    modifier = Modifier.fillMaxWidth(0.85f).heightIn(max = 180.dp),
+                )
+            }
+            if (cue.text.isNotEmpty()) {
+                Box(
+                    Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(Color(0xB8000000))
+                        .padding(horizontal = 16.dp, vertical = 6.dp)
+                ) {
+                    Text(
+                        text = cue.text,
+                        color = Color.White,
+                        fontSize = 26.sp,
+                        lineHeight = 34.sp,
+                        fontWeight = FontWeight.Medium,
+                        textAlign = TextAlign.Center,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+internal fun TrackSelectionOverlay(
+    tracks: VideoTracksState,
+    onSelectAudio: (MediaTrackItem) -> Unit,
+    onSelectSubtitle: (MediaTrackItem) -> Unit,
+    onDisableSubtitles: () -> Unit,
+) {
+    val initialFocus = remember { FocusRequester() }
+    val showAudio = tracks.audioTracks.isNotEmpty()
+    val showSubtitles = tracks.subtitleTracks.isNotEmpty()
+    val unsupportedTag = stringResource(R.string.lc_track_unsupported)
+
+    val initialTarget = remember {
+        (if (tracks.audioTracks.size > 1) {
+            tracks.audioTracks.indexOfFirst { it.selected && it.supported }.takeIf { it >= 0 }?.let { "audio:$it" }
+                ?: tracks.audioTracks.indexOfFirst { it.supported }.takeIf { it >= 0 }?.let { "audio:$it" }
+        } else null)
+            ?: (if (showSubtitles) {
+                tracks.subtitleTracks.indexOfFirst { it.selected && it.supported }.takeIf { it >= 0 }?.let { "sub:$it" }
+                    ?: "sub:off"
+            } else null)
+            ?: tracks.audioTracks.indexOfFirst { it.supported }.takeIf { it >= 0 }?.let { "audio:$it" }
+    }
+
+    Box(
+        Modifier
+            .fillMaxSize()
+            .background(Color(0x99000000))
+            .padding(horizontal = 56.dp, vertical = 40.dp)
+            .testTag("track-menu"),
+        contentAlignment = Alignment.BottomCenter,
+    ) {
+        Column(
+            Modifier
+                .widthIn(max = 820.dp)
+                .fillMaxWidth()
+                .heightIn(max = 390.dp)
+                .clip(RoundedCornerShape(22.dp))
+                .background(Color(0xF2151A22))
+                .border(1.dp, Tv.Stroke, RoundedCornerShape(22.dp))
+                .padding(horizontal = 28.dp, vertical = 22.dp),
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(stringResource(R.string.lc_track_menu_title), style = Tv.Title, modifier = Modifier.weight(1f))
+                Text(stringResource(R.string.lc_track_menu_hint), style = Tv.Caption)
+            }
+            Spacer(Modifier.height(16.dp))
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(24.dp),
+            ) {
+                if (showAudio) {
+                    Column(Modifier.weight(1f)) {
+                        Text(stringResource(R.string.lc_track_audio), style = Tv.Caption.copy(color = Tv.Accent))
+                        Spacer(Modifier.height(8.dp))
+                        Column(
+                            Modifier.verticalScroll(rememberScrollState()),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            tracks.audioTracks.forEachIndexed { idx, item ->
+                                val detailText = if (item.supported) {
+                                    item.detail
+                                } else {
+                                    listOf(item.detail, unsupportedTag).filter { it.isNotEmpty() }.joinToString(" · ")
+                                }
+                                TrackOptionRow(
+                                    label = item.label,
+                                    detail = detailText,
+                                    selected = item.selected,
+                                    enabled = item.supported,
+                                    modifier = if (initialTarget == "audio:$idx") Modifier.focusRequester(initialFocus) else Modifier,
+                                    onClick = { onSelectAudio(item) },
+                                )
+                            }
+                        }
+                    }
+                }
+                if (showSubtitles) {
+                    Column(Modifier.weight(1f)) {
+                        Text(stringResource(R.string.lc_track_subtitles), style = Tv.Caption.copy(color = Tv.Accent))
+                        Spacer(Modifier.height(8.dp))
+                        Column(
+                            Modifier.verticalScroll(rememberScrollState()),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            TrackOptionRow(
+                                label = stringResource(R.string.lc_track_subtitle_off),
+                                detail = "",
+                                selected = tracks.isSubtitleOffSelected,
+                                enabled = true,
+                                modifier = if (initialTarget == "sub:off") Modifier.focusRequester(initialFocus) else Modifier,
+                                onClick = onDisableSubtitles,
+                            )
+                            tracks.subtitleTracks.forEachIndexed { idx, item ->
+                                val detailText = if (item.supported) {
+                                    item.detail
+                                } else {
+                                    listOf(item.detail, unsupportedTag).filter { it.isNotEmpty() }.joinToString(" · ")
+                                }
+                                TrackOptionRow(
+                                    label = item.label,
+                                    detail = detailText,
+                                    selected = !tracks.subtitlesDisabled && item.selected,
+                                    enabled = item.supported,
+                                    modifier = if (initialTarget == "sub:$idx") Modifier.focusRequester(initialFocus) else Modifier,
+                                    onClick = { onSelectSubtitle(item) },
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        if (initialTarget != null) runCatching { initialFocus.requestFocus() }
+    }
+}
+
+@Composable
+private fun TrackOptionRow(
+    label: String,
+    detail: String,
+    selected: Boolean,
+    enabled: Boolean,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit,
+) {
+    var focused by remember { mutableStateOf(false) }
+    val bg by animateColorAsState(
+        when {
+            !enabled -> Color.Transparent
+            focused -> Tv.SurfaceRaised
+            selected -> Tv.AccentSoft
+            else -> Color.Transparent
+        },
+        label = "trackRowBg",
+    )
+    val labelColor = when {
+        !enabled -> Tv.TextTertiary
+        selected -> Tv.Accent
+        else -> Tv.TextPrimary
+    }
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .background(bg)
+            .border(1.dp, if (enabled && focused) Tv.Accent else Color.Transparent, RoundedCornerShape(12.dp))
+            .tvClickable(onClick = onClick, enabled = enabled) { focused = it }
+            .padding(horizontal = 14.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(Modifier.size(20.dp), contentAlignment = Alignment.Center) {
+            if (selected) {
+                Icon(Icons.Rounded.Check, contentDescription = null, tint = Tv.Accent, modifier = Modifier.size(18.dp))
+            }
+        }
+        Spacer(Modifier.width(10.dp))
+        Column(Modifier.weight(1f)) {
+            Text(
+                text = label,
+                style = Tv.Label.copy(color = labelColor),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (detail.isNotEmpty()) {
+                Text(
+                    text = detail,
+                    style = Tv.Caption.copy(color = if (enabled) Tv.TextSecondary else Tv.TextTertiary),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
         }
     }
 }

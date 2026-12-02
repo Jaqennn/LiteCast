@@ -56,7 +56,9 @@ import io.github.jqssun.airplay.download.VideoDownloader
 import io.github.jqssun.airplay.renderer.AirPlayVideoPlayer
 import io.github.jqssun.airplay.renderer.PlayOptions
 import io.github.jqssun.airplay.renderer.AudioRenderer
+import io.github.jqssun.airplay.renderer.SubtitleCue
 import io.github.jqssun.airplay.renderer.VideoRenderer
+import io.github.jqssun.airplay.renderer.VideoTracksState
 import io.github.jqssun.airplay.ui.isTvDevice
 import io.github.litecast.net.LanProxyBypass
 import io.github.jqssun.airplay.viewmodel.DebugInfo
@@ -189,6 +191,12 @@ open class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener
     // container/manifest metadata
     private val _videoTitle = MutableStateFlow("")
     val videoTitle = _videoTitle.asStateFlow()
+
+    private val _videoTracks = MutableStateFlow(VideoTracksState())
+    val videoTracks = _videoTracks.asStateFlow()
+
+    private val _videoCues = MutableStateFlow<List<SubtitleCue>>(emptyList())
+    val videoCues = _videoCues.asStateFlow()
 
     // recent /playback-info polls with no playback = pending video; polls start ~1s before /play
     @Volatile private var _lastVideoPollAt = 0L
@@ -580,6 +588,8 @@ open class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener
             _videoPlaybackSize.value = width to height
         }
         airPlayVideoPlayer.onTitle = { _videoTitle.value = it ?: "" }
+        airPlayVideoPlayer.onTracksChanged = { _videoTracks.value = it }
+        airPlayVideoPlayer.onCues = { _videoCues.value = it }
         airPlayVideoPlayer.onEnded = { _endVideoPlayback("AirPlay Video stopped (player)") }
         airPlayVideoPlayer.onError = { error -> _onVideoError(error) }
         airPlayVideoPlayer.onPlaybackInfo = { snapshot ->
@@ -954,6 +964,8 @@ open class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener
         _videoPlaybackActive.value = false
         _mirroringActive.value = false
         _videoPlaybackInfo.value = VideoPlaybackInfo()
+        _videoTracks.value = VideoTracksState()
+        _videoCues.value = emptyList()
         _lastVideoPollAt = 0
         _videoPollSuppressed = false
         _coverArtBytes = null
@@ -1009,6 +1021,19 @@ open class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener
         airPlayVideoPlayer.seekBy(deltaMs)
     }
 
+    fun selectVideoAudioTrack(groupIndex: Int, trackIndex: Int) {
+        airPlayVideoPlayer.selectAudioTrack(groupIndex, trackIndex)
+    }
+
+    fun selectVideoSubtitleTrack(groupIndex: Int, trackIndex: Int) {
+        airPlayVideoPlayer.selectSubtitleTrack(groupIndex, trackIndex)
+    }
+
+    fun disableVideoSubtitles() {
+        _videoCues.value = emptyList()
+        airPlayVideoPlayer.disableSubtitles()
+    }
+
     fun stopVideoPlayback() = _endVideoPlayback("AirPlay Video stopped (local)")
 
     fun downloadVideo() {
@@ -1024,6 +1049,8 @@ open class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener
         if (_videoSource.value == VideoSource.DLNA) _releaseDlnaSession()
         _videoSource.value = VideoSource.AIRPLAY
         _videoError.value = null
+        _videoTracks.value = VideoTracksState()
+        _videoCues.value = emptyList()
         _mainHandler.removeCallbacks(_dlnaFailEnd)
         _mainHandler.removeCallbacks(_airplayFailEnd)
         _mainHandler.removeCallbacks(_slowStart)
@@ -1042,6 +1069,8 @@ open class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener
         if (_videoSource.value == VideoSource.DLNA) _releaseDlnaSession()
         _videoSource.value = VideoSource.AIRPLAY
         _videoError.value = null
+        _videoTracks.value = VideoTracksState()
+        _videoCues.value = emptyList()
         _mainHandler.removeCallbacks(_dlnaFailEnd)
         _mainHandler.removeCallbacks(_airplayFailEnd)
         _mainHandler.removeCallbacks(_slowStart)
@@ -1103,6 +1132,8 @@ open class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener
         _videoPlaybackAspect.value = 16f / 9f
         _videoPlaybackSize.value = null
         _videoTitle.value = ""
+        _videoTracks.value = VideoTracksState()
+        _videoCues.value = emptyList()
         _videoPlaybackActive.value = true
         _armSlowStart()
         requestMediaAudioFocus(AudioAttributes.CONTENT_TYPE_MOVIE)
@@ -1659,6 +1690,8 @@ open class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener
         _videoPlaybackAspect.value = 16f / 9f
         _videoPlaybackSize.value = null
         _videoTitle.value = title
+        _videoTracks.value = VideoTracksState()
+        _videoCues.value = emptyList()
         _videoPlaybackActive.value = true
         _armSlowStart()
         requestMediaAudioFocus(AudioAttributes.CONTENT_TYPE_MOVIE)

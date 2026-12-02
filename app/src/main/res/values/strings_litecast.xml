@@ -72,6 +72,14 @@
     <string name="lc_key_exit">Exit</string>
     <string name="lc_key_tracks">Previous / next</string>
     <string name="lc_key_disconnect">Disconnect</string>
+    <string name="lc_key_tracks_menu">↓ / Menu</string>
+    <string name="lc_key_audio_subtitles">Audio / subtitles</string>
+    <string name="lc_track_menu_title">Audio &amp; subtitles</string>
+    <string name="lc_track_menu_hint">↑↓ Choose · OK Select · Back to close</string>
+    <string name="lc_track_audio">Audio</string>
+    <string name="lc_track_subtitles">Subtitles</string>
+    <string name="lc_track_subtitle_off">Off</string>
+    <string name="lc_track_unsupported">Unsupported</string>
 
     <string name="lc_error_link_expired">The link has expired or was refused. Cast again from your phone.</string>
     <string name="lc_error_decode">This TV cannot decode this video.</string>

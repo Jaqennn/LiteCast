@@ -71,6 +71,14 @@
     <string name="lc_key_exit">退出</string>
     <string name="lc_key_tracks">上一首 / 下一首</string>
     <string name="lc_key_disconnect">断开</string>
+    <string name="lc_key_tracks_menu">↓ / 菜单</string>
+    <string name="lc_key_audio_subtitles">音轨 / 字幕</string>
+    <string name="lc_track_menu_title">音轨与字幕</string>
+    <string name="lc_track_menu_hint">↑↓ 选择 · OK 切换 · 返回关闭</string>
+    <string name="lc_track_audio">音轨</string>
+    <string name="lc_track_subtitles">字幕</string>
+    <string name="lc_track_subtitle_off">关闭字幕</string>
+    <string name="lc_track_unsupported">设备不支持</string>
 
     <string name="lc_error_link_expired">链接已失效或被拒绝，请在手机上重新投屏。</string>
     <string name="lc_error_decode">这台电视无法解码这个视频。</string>
