@@ -35,6 +35,12 @@ jobs:
         run: |
           g++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -Iapp/src/main/cpp app/src/main/cpp/tests/timeline_flush_test.cpp -o /tmp/timeline-test
           /tmp/timeline-test
+          rm -rf /tmp/uxplay-test
+          mkdir -p /tmp/uxplay-test
+          cp -r app/src/main/cpp/third_party/UxPlay/lib /tmp/uxplay-test/lib
+          (cd /tmp/uxplay-test && git apply --unidiff-zero "$GITHUB_WORKSPACE/app/src/main/cpp/patches/UxPlay/0011-fix-audio-resend-stall-and-no-data-marker.patch")
+          gcc -std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -fsanitize=address,undefined -I/tmp/uxplay-test/lib /tmp/uxplay-test/lib/raop_buffer.c /tmp/uxplay-test/lib/byteutils.c app/src/main/cpp/tests/raop_buffer_test.c -o /tmp/raop-buffer-test
+          /tmp/raop-buffer-test
 
       - name: Unit tests and lint
         run: ./gradlew --continue --stacktrace testDebugUnitTest lintDebug

@@ -237,15 +237,17 @@ public:
             mRing.write(pcm, samples);
             return;
         }
-        const int64_t durNs = samples * NS_PER_SEC / mChannels / mSampleRate;
+        const int64_t durNs = (int64_t)samples * NS_PER_SEC / mChannels / mSampleRate;
 
         // consumer underran since last write: it already played the gap as real-time
         // silence, re-anchor so we don't also insert it here, and reset the jitter
         // tracker baseline so a clock shift or pause gap doesn't poison mBaseNs
         const bool underran = mUnderran.exchange(false, std::memory_order_relaxed);
-        const int64_t rawGapNs = ptsNs - mExpectedPtsNs;
-        if (underran || rawGapNs > MAX_GAP_NS || rawGapNs < -MAX_GAP_NS) mTracker.reanchor();
-        if (underran) {
+        const bool unanchored = (mExpectedPtsNs == 0);
+        const int64_t rawGapNs = unanchored ? 0 : (ptsNs - mExpectedPtsNs);
+        const bool longGap = unanchored || rawGapNs > MAX_SILENCE_GAP_NS || rawGapNs < -MAX_GAP_NS;
+        if (underran || longGap) mTracker.reanchor();
+        if (underran || unanchored) {
             mExpectedPtsNs = ptsNs;
         }
         const int64_t gapNs = ptsNs - mExpectedPtsNs;
@@ -253,14 +255,24 @@ public:
         // no-op in static-cushion mode
         mTracker.observe(ptsNs, monoNs(), durNs);
 
-        if (gapNs > MAX_GAP_NS || gapNs < -MAX_GAP_NS) {
-            // discontinuity: write immediately. new sound after long silence resets
-            // backlog to ideal size (less latency); on clock resync we keep the sound
+        if (gapNs > MAX_SILENCE_GAP_NS || gapNs < -MAX_GAP_NS) {
+            // discontinuity or long silence pause (e.g. episode switch / no_data_marker):
+            // re-anchor without backfilling large silence blocks into mRing
         } else if (gapNs > SLACK_NS) {
-            // sender left gap: reproduce as silence so timing is exact
-            const size_t silenceFrames = (size_t)(gapNs * mSampleRate / NS_PER_SEC);
-            writeSilenceFrames(silenceFrames);
-            mMetrics.countSilence();
+            // small jitter/packet-loss gap: reproduce as silence only if ring still has
+            // audio (empty ring means consumer already output real-time silence) and
+            // never pad past soft cap
+            const size_t avail = mRing.available();
+            const size_t cap = capOf(mTracker.target());
+            if (avail > 0 && avail < cap) {
+                const size_t maxSilenceFrames = (cap - avail) / mChannels;
+                const size_t wantFrames = (size_t)(gapNs * mSampleRate / NS_PER_SEC);
+                const size_t silenceFrames = std::min(wantFrames, maxSilenceFrames);
+                if (silenceFrames > 0) {
+                    writeSilenceFrames(silenceFrames);
+                    mMetrics.countSilence();
+                }
+            }
         } else if (gapNs < -SLACK_NS) {
             // slot already passed (late/overlap): drop
             mMetrics.countDrop();
@@ -294,23 +306,51 @@ public:
         const size_t tuned = mTracker.target();
         const int64_t now = monoNs();
 
-        // bound latency: cap tracks tuned cushion live so a calmed link sheds latency
-        // without an underrun. each trim costs a glitch, so be conservative: trim only
-        // after backlog stayed above cap for TRIM_SUSTAIN (skip transient spikes), at
-        // most once per TRIM_THROTTLE, and not within that window of an underrun
-        // (trimming while rebuilding cushion is counterproductive)
+        // bound latency: soft cap tracks tuned cushion live with conservative sustain +
+        // throttle so mild jitter doesn't glitch; hard cap snaps back immediately when
+        // backlog spikes (e.g. burst after stall) instead of playing seconds-old audio
         const size_t avail = mRing.available();
-        if (avail > capOf(tuned)) {
+        const size_t softCap = capOf(tuned);
+        const size_t hardCap = hardCapOf(tuned);
+        if (avail > softCap) {
             if (mAboveCapSinceNs == 0) mAboveCapSinceNs = now;
         } else {
             mAboveCapSinceNs = 0;
         }
-        if (mAboveCapSinceNs != 0 && now - mAboveCapSinceNs >= TRIM_SUSTAIN_NS
-                && now - mLastTrimBlockNs >= TRIM_THROTTLE_NS) {
-            mRing.skip(avail - tuned);
-            mMetrics.countTrim();
-            mLastTrimBlockNs = now;
-            mAboveCapSinceNs = 0;
+        const bool hardTrim = avail > hardCap;
+        const bool softTrim = !hardTrim && mAboveCapSinceNs != 0
+                && now - mAboveCapSinceNs >= TRIM_SUSTAIN_NS
+                && now - mLastTrimBlockNs >= TRIM_THROTTLE_NS;
+
+        int16_t xfadeOld[XFADE_MAX_SAMPLES];
+        size_t xfadeSamples = 0;
+        bool didTrim = false;
+        if (hardTrim || softTrim) {
+            const size_t target = std::max(tuned, need);
+            const size_t drop = avail > target ? (avail - target) : 0;
+            if (drop > 0) {
+                didTrim = true;
+                if (mChannels <= XFADE_MAX_CHANNELS) {
+                    const size_t xfadeFrames = std::min<size_t>(
+                        (size_t)mSampleRate * TRIM_XFADE_MS / 1000, XFADE_MAX_FRAMES);
+                    xfadeSamples = std::min<size_t>(xfadeFrames * mChannels, std::min(need, drop));
+                    xfadeSamples = (xfadeSamples / mChannels) * mChannels;
+                }
+                if (xfadeSamples > 0) {
+                    if (!mPriming) {
+                        mRing.read(xfadeOld, xfadeSamples);
+                    } else {
+                        memset(xfadeOld, 0, xfadeSamples * sizeof(int16_t));
+                        mRing.skip(xfadeSamples);
+                    }
+                    mRing.skip(drop - xfadeSamples);
+                } else {
+                    mRing.skip(drop);
+                }
+                mMetrics.countTrim();
+                mLastTrimBlockNs = now;
+                mAboveCapSinceNs = 0;
+            }
         }
 
         // prebuffer: hold output until cushion fills, builds jitter headroom
@@ -336,6 +376,19 @@ public:
         }
 
         const size_t got = mRing.read(out, need);
+        if (didTrim && xfadeSamples > 0 && got > 0) {
+            const size_t n = std::min(xfadeSamples, got);
+            const size_t fadeFrames = n / mChannels;
+            const int32_t denom = (int32_t)(fadeFrames + 1);
+            for (size_t f = 0; f < fadeFrames; ++f) {
+                const int32_t wNew = (int32_t)(f + 1);
+                const int32_t wOld = (int32_t)(fadeFrames - f);
+                for (int c = 0; c < mChannels; ++c) {
+                    const size_t idx = f * mChannels + (size_t)c;
+                    out[idx] = (int16_t)((xfadeOld[idx] * wOld + out[idx] * wNew) / denom);
+                }
+            }
+        }
         if (got < need) {
             memset(out + got, 0, (need - got) * sizeof(int16_t));
             mPriming = true;
@@ -382,6 +435,11 @@ private:
         return std::max(cushionSamples * 2, (size_t)mSampleRate * TRIM_FLOOR_MS / 1000 * mChannels);
     }
 
+    // hard latency ceiling: bypasses sustain/throttle when burst backlog blows past 2x soft cap
+    size_t hardCapOf(size_t cushionSamples) const {
+        return std::max(capOf(cushionSamples) * 2, (size_t)mSampleRate * HARD_CAP_FLOOR_MS / 1000 * mChannels);
+    }
+
     void writeSilenceFrames(size_t frames) {
         int16_t zeros[512] = {0};  // 256 stereo frames per chunk
         size_t samples = frames * mChannels;
@@ -392,12 +450,18 @@ private:
         }
     }
 
-    static constexpr int64_t SLACK_NS = 10'000'000LL;    // ignore <10ms gaps (NTP shift, rounding)
-    static constexpr int64_t MAX_GAP_NS = 750'000'000LL; // >750ms = discontinuity, re-anchor
-    static constexpr int TRIM_FLOOR_MS = 30;             // min trim point even for tiny cushion
-    static constexpr int TRIM_THROTTLE_MS = 2000;        // min spacing between trims, and after underrun
+    static constexpr int64_t SLACK_NS = 10'000'000LL;         // ignore <10ms gaps (NTP shift, rounding)
+    static constexpr int64_t MAX_SILENCE_GAP_NS = 120'000'000LL; // >120ms positive gap = pause/discontinuity, no silence backfill
+    static constexpr int64_t MAX_GAP_NS = 750'000'000LL;      // <-750ms negative jump = clock resync, re-anchor
+    static constexpr int TRIM_FLOOR_MS = 30;                  // min trim point even for tiny cushion
+    static constexpr int HARD_CAP_FLOOR_MS = 500;             // min hard-trim floor for sudden bursts
+    static constexpr int TRIM_XFADE_MS = 3;                   // ~3ms crossfade across trim boundary
+    static constexpr size_t XFADE_MAX_FRAMES = 128;
+    static constexpr int XFADE_MAX_CHANNELS = 2;
+    static constexpr size_t XFADE_MAX_SAMPLES = XFADE_MAX_FRAMES * XFADE_MAX_CHANNELS;
+    static constexpr int TRIM_THROTTLE_MS = 2000;             // min spacing between trims, and after underrun
     static constexpr int64_t TRIM_THROTTLE_NS = (int64_t)TRIM_THROTTLE_MS * 1'000'000LL;
-    static constexpr int TRIM_SUSTAIN_MS = 2000;         // backlog must exceed cap this long before trim
+    static constexpr int TRIM_SUSTAIN_MS = 2000;              // backlog must exceed cap this long before trim
     static constexpr int64_t TRIM_SUSTAIN_NS = (int64_t)TRIM_SUSTAIN_MS * 1'000'000LL;
 
     const int mSampleRate;

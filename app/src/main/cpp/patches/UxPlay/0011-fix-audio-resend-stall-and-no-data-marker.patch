@@ -1,0 +1,231 @@
+diff --git a/lib/raop_buffer.c b/lib/raop_buffer.c
+index 45a3e4c..6df74fd 100644
+--- a/lib/raop_buffer.c
++++ b/lib/raop_buffer.c
+@@ -34,6 +34,7 @@
+ #include "byteutils.h"
+ 
+ #define RAOP_BUFFER_LENGTH 256
++#define RAOP_DEFAULT_MAX_RESEND_WAIT 24
+ 
+ typedef struct {
+     /* Data available */
+@@ -59,6 +60,7 @@ struct raop_buffer_s {
+     int is_empty;
+     unsigned short first_seqnum;
+     unsigned short last_seqnum;
++    unsigned short max_resend_wait;
+ 
+     /* RTP buffer entries */
+     raop_buffer_entry_t entries[RAOP_BUFFER_LENGTH];
+@@ -86,6 +88,7 @@ raop_buffer_init(logger_t *logger,
+     }
+ 
+     raop_buffer->is_empty = 1;
++    raop_buffer->max_resend_wait = RAOP_DEFAULT_MAX_RESEND_WAIT;
+ 
+     return raop_buffer;
+ }
+@@ -172,8 +175,11 @@ raop_buffer_enqueue(raop_buffer_t *raop_buffer, unsigned char *data, unsigned sh
+     if (datalen < 12 || datalen > RAOP_PACKET_LEN) {
+         return -1;
+     }
+-    /* before time is synchronized, some empty data packets are sent */
+-    if (datalen == 12 || (datalen == 16 && !memcmp(&data[12], empty_packet_marker, 4))) {
++    /* before time is synchronized, some empty data packets are sent;
++     * mid-stream empty / no_data_marker packets still increment seqnum, so
++     * record them as acknowledged empty slots instead of leaving resend holes */
++    int is_empty_packet = (datalen == 12 || (datalen == 16 && !memcmp(&data[12], empty_packet_marker, 4)));
++    if (is_empty_packet && raop_buffer->is_empty) {
+         return 0;
+     }
+     int payload_size = datalen - 12;
+@@ -192,15 +198,23 @@ raop_buffer_enqueue(raop_buffer_t *raop_buffer, unsigned char *data, unsigned sh
+     }
+ 
+     /* Check that there is always space in the buffer, otherwise flush */
+-    if (seqnum_cmp(seqnum, raop_buffer->first_seqnum + RAOP_BUFFER_LENGTH) >= 0) {
++    if (!raop_buffer->is_empty && seqnum_cmp(seqnum, raop_buffer->first_seqnum + RAOP_BUFFER_LENGTH) >= 0) {
+         raop_buffer_flush(raop_buffer, seqnum);
+     }
+ 
+     /* Get entry corresponding our seqnum */
+     raop_buffer_entry_t *entry = &raop_buffer->entries[seqnum % RAOP_BUFFER_LENGTH];
+     if (entry->filled && seqnum_cmp(entry->seqnum, seqnum) == 0) {
+-        /* Packet resend, we can safely ignore */
+-        return 0;
++        if (is_empty_packet || entry->payload_data != NULL) {
++            /* Packet resend / duplicate: never overwrite an existing valid payload */
++            return 0;
++        }
++    }
++
++    if (entry->payload_data != NULL) {
++        free(entry->payload_data);
++        entry->payload_data = NULL;
++        entry->payload_size = 0;
+     }
+ 
+     /* Update the raop_buffer entry header */
+@@ -208,6 +222,15 @@ raop_buffer_enqueue(raop_buffer_t *raop_buffer, unsigned char *data, unsigned sh
+     entry->rtp_timestamp = byteutils_get_int_be(data, 4);
+     entry->filled = 1;
+ 
++    if (is_empty_packet) {
++        entry->payload_data = NULL;
++        entry->payload_size = 0;
++        if (seqnum_cmp(seqnum, raop_buffer->last_seqnum) > 0) {
++            raop_buffer->last_seqnum = seqnum;
++        }
++        return 1;
++    }
++
+     entry->payload_data = malloc(payload_size);
+     int decrypt_ret = raop_buffer_decrypt(raop_buffer, data, entry->payload_data, payload_size, &entry->payload_size);
+     assert(decrypt_ret >= 0);
+@@ -229,49 +252,74 @@ void *
+ raop_buffer_dequeue(raop_buffer_t *raop_buffer, unsigned int *length, uint32_t *rtp_timestamp, unsigned short *seqnum, int no_resend) {
+     assert(raop_buffer);
+ 
+-    /* Calculate number of entries in the current buffer */
+-    short entry_count = seqnum_cmp(raop_buffer->last_seqnum, raop_buffer->first_seqnum)+1;
++    while (1) {
++        /* Calculate number of entries in the current buffer */
++        short entry_count = seqnum_cmp(raop_buffer->last_seqnum, raop_buffer->first_seqnum)+1;
+ 
+-    /* Cannot dequeue from empty buffer */
+-    if (raop_buffer->is_empty || entry_count <= 0) {
+-        return NULL;
+-    }
+-
+-    /* Get the first buffer entry for inspection */
+-    raop_buffer_entry_t *entry = &raop_buffer->entries[raop_buffer->first_seqnum % RAOP_BUFFER_LENGTH];
+-    if (no_resend) {
+-        /* If we do no resends, always return the first entry */
+-    } else if (!entry->filled) {
+-        /* Check how much we have space left in the buffer */
+-        if (entry_count < RAOP_BUFFER_LENGTH) {
+-            /* Return nothing and hope resend gets on time */
++        /* Cannot dequeue from empty buffer */
++        if (raop_buffer->is_empty || entry_count <= 0) {
+             return NULL;
+         }
+-        /* Risk of buffer overrun, return empty buffer */
++
++        /* Get the first buffer entry for inspection */
++        raop_buffer_entry_t *entry = &raop_buffer->entries[raop_buffer->first_seqnum % RAOP_BUFFER_LENGTH];
++        if (no_resend) {
++            /* If we do no resends, always advance past missing entries */
++        } else if (!entry->filled) {
++            unsigned short wait_limit = raop_buffer->max_resend_wait;
++            if (wait_limit == 0 || wait_limit > RAOP_BUFFER_LENGTH) {
++                wait_limit = RAOP_BUFFER_LENGTH;
++            }
++            /* Wait up to wait_limit packets for resend instead of stalling the whole ring */
++            if (entry_count < (short) wait_limit) {
++                /* Return nothing and hope resend gets on time */
++                return NULL;
++            }
++            /* Resend wait limit exceeded, skip missing slot */
++        }
++
++        /* Update buffer and validate entry */
++        raop_buffer->first_seqnum += 1;
++        if (!entry->filled) {
++            continue;
++        }
++        entry->filled = 0;
++
++        /* Consume acknowledged empty / no_data_marker slots without stopping the caller loop */
++        if (entry->payload_data == NULL || entry->payload_size == 0) {
++            if (entry->payload_data != NULL) {
++                free(entry->payload_data);
++                entry->payload_data = NULL;
++            }
++            entry->payload_size = 0;
++            continue;
++        }
++
++        /* Return entry payload buffer */
++        *rtp_timestamp = entry->rtp_timestamp;
++        *seqnum = entry->seqnum;
++        *length = entry->payload_size;
++        entry->payload_size = 0;
++        void* data = entry->payload_data;
++        entry->payload_data = NULL;
++        return data;
+     }
++}
+ 
+-    /* Update buffer and validate entry */
+-    raop_buffer->first_seqnum += 1;
+-    if (!entry->filled) {
+-        return NULL;
++void raop_buffer_set_max_resend_wait(raop_buffer_t *raop_buffer, unsigned short max_wait) {
++    assert(raop_buffer);
++    if (max_wait == 0 || max_wait > RAOP_BUFFER_LENGTH) {
++        raop_buffer->max_resend_wait = RAOP_BUFFER_LENGTH;
++    } else {
++        raop_buffer->max_resend_wait = max_wait;
+     }
+-    entry->filled = 0;
+-
+-    /* Return entry payload buffer */
+-    *rtp_timestamp = entry->rtp_timestamp;
+-    *seqnum = entry->seqnum;
+-    *length = entry->payload_size;
+-    entry->payload_size = 0;
+-    void* data = entry->payload_data;
+-    entry->payload_data = NULL;
+-    return data;
+ }
+ 
+ void raop_buffer_handle_resends(raop_buffer_t *raop_buffer, raop_resend_cb_t resend_cb, void *opaque) {
+     assert(raop_buffer);
+     assert(resend_cb);
+ 
+-    if (seqnum_cmp(raop_buffer->first_seqnum, raop_buffer->last_seqnum) < 0) {
++    if (!raop_buffer->is_empty && seqnum_cmp(raop_buffer->first_seqnum, raop_buffer->last_seqnum) < 0) {
+         unsigned short seqnum, count = 0;
+         logger_log(raop_buffer->logger, LOGGER_DEBUG, "raop_buffer_handle_resends first_seqnum=%u last seqnum=%u",
+                    raop_buffer->first_seqnum, raop_buffer->last_seqnum);
+diff --git a/lib/raop_buffer.h b/lib/raop_buffer.h
+index a3322da..de975ef 100644
+--- a/lib/raop_buffer.h
++++ b/lib/raop_buffer.h
+@@ -31,6 +31,7 @@ raop_buffer_t *raop_buffer_init(logger_t *logger,
+ int raop_buffer_enqueue(raop_buffer_t *raop_buffer, unsigned char *data, unsigned short datalen, int use_seqnum);
+ void *raop_buffer_dequeue(raop_buffer_t *raop_buffer, unsigned int *length, uint32_t *rtp_timestamp, unsigned short *seqnum, int no_resend);
+ void raop_buffer_handle_resends(raop_buffer_t *raop_buffer, raop_resend_cb_t resend_cb, void *opaque);
++void raop_buffer_set_max_resend_wait(raop_buffer_t *raop_buffer, unsigned short max_wait);
+ void raop_buffer_flush(raop_buffer_t *raop_buffer, int next_seq);
+ 
+ int raop_buffer_decrypt(raop_buffer_t *raop_buffer, unsigned char *data, unsigned char* output,
+diff --git a/lib/raop_rtp.c b/lib/raop_rtp.c
+index 64eb7fb..a8cc7c5 100644
+--- a/lib/raop_rtp.c
++++ b/lib/raop_rtp.c
+@@ -588,9 +588,9 @@ raop_rtp_thread_udp(void *arg)
+                  raop_rtp->initial_sync = true;
+             }	    
+ 
+-            if (packetlen == 12 ||(packetlen == 16 && memcmp(packet + 12, no_data_marker, 4) == 0)) {
+-                /* this is a "no data" packet */
+-	        /* the first such packet could be used to provide the initial rtptime and seqnum formerly given in the RECORD request */
++            if (!raop_rtp->initial_sync &&
++                (packetlen == 12 || (packetlen == 16 && memcmp(packet + 12, no_data_marker, 4) == 0))) {
++                /* initial "no data" packet before sync */
+                 continue;
+             }
+ 	    
+@@ -667,7 +667,9 @@ raop_rtp_start_audio(raop_rtp_t *raop_rtp,  unsigned short *control_rport, unsig
+     }
+ 
+     raop_rtp->ct = *ct;
+-    raop_rtp->rtp_clock_rate = SECOND_IN_NSECS / *sr;
++    raop_rtp->rtp_clock_rate = (double) SECOND_IN_NSECS / (double) (*sr);
++    /* Mirroring (AAC-ELD, ct=8) is real-time with 3x redundancy; ALAC/AAC-LC are buffered audio. */
++    raop_buffer_set_max_resend_wait(raop_rtp->buffer, (*ct == 8) ? 16 : 64);
+ 
+     /* Initialize ports and sockets */
+     raop_rtp->control_lport = *control_lport;
