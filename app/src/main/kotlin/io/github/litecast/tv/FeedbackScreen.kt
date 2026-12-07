@@ -5,10 +5,8 @@
 
 package io.github.litecast.tv
 
-import android.content.ClipData
-import android.content.ClipboardManager
-import android.content.Context
 import android.widget.Toast
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -21,53 +19,138 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import io.github.jqssun.airplay.R
 import io.github.litecast.DeviceInfo
 import io.github.litecast.diagnostics.DiagnosticReport
 import io.github.litecast.diagnostics.Diagnostics
+import io.github.litecast.diagnostics.LanIpSelector
+import io.github.litecast.diagnostics.LogShareServer
+import io.github.litecast.diagnostics.QrCode
+import java.util.concurrent.atomic.AtomicInteger
+import kotlin.math.floor
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 @Composable
 internal fun FeedbackScreen(onBack: () -> Unit) {
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val scope = rememberCoroutineScope()
     val info = remember { DeviceInfo.current(context) }
     val report by Diagnostics.reports.collectAsState()
     val liveTrace = remember(report) { Diagnostics.nativeTraceText() }
     LaunchedEffect(report?.id) { report?.let(Diagnostics::acknowledge) }
+
+    var activeServer by remember { mutableStateOf<LogShareServer?>(null) }
+    val shareGen = remember { AtomicInteger(0) }
+
+    fun closeQrShare() {
+        shareGen.incrementAndGet()
+        activeServer?.close()
+        activeServer = null
+    }
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_STOP || event == Lifecycle.Event.ON_DESTROY) {
+                closeQrShare()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            closeQrShare()
+        }
+    }
+
+    val deviceSummary = remember(info) {
+        "${info.brand} / ${info.model} · ${info.android} · LiteCast ${info.app}"
+    }
+
     FeedbackContent(
         info = info,
         report = report,
         liveTrace = liveTrace,
-        onCopy = { fullText ->
-            (context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager)
-                .setPrimaryClip(ClipData.newPlainText("LiteCast diagnostic", fullText))
-            Toast.makeText(context, R.string.lc_diag_copied, Toast.LENGTH_SHORT).show()
+        qrUrl = activeServer?.url,
+        onOpenQr = { fullText ->
+            closeQrShare()
+            val gen = shareGen.incrementAndGet()
+            val appContext = context.applicationContext ?: context
+            scope.launch {
+                val lanIp = withContext(Dispatchers.IO) { LanIpSelector.findLanIpv4(appContext) }
+                if (gen != shareGen.get()) return@launch
+                if (lanIp.isNullOrBlank()) {
+                    Toast.makeText(context, R.string.lc_diag_qr_no_network, Toast.LENGTH_SHORT).show()
+                    return@launch
+                }
+                val started = withContext(Dispatchers.IO) {
+                    runCatching {
+                        LogShareServer.start(
+                            hostIp = lanIp,
+                            deviceSummary = deviceSummary,
+                            fullLogText = fullText,
+                        )
+                    }.getOrNull()
+                }
+                if (gen != shareGen.get()) {
+                    started?.close()
+                    return@launch
+                }
+                if (started != null) {
+                    activeServer = started
+                } else {
+                    Toast.makeText(context, R.string.lc_diag_qr_start_failed, Toast.LENGTH_SHORT).show()
+                }
+            }
         },
-        onBack = onBack,
+        onDismissQr = ::closeQrShare,
+        onBack = {
+            closeQrShare()
+            onBack()
+        },
     )
 }
 
@@ -76,10 +159,13 @@ internal fun FeedbackContent(
     info: DeviceInfo.Info,
     report: DiagnosticReport? = null,
     liveTrace: String = "",
-    onCopy: ((String) -> Unit)? = null,
+    qrUrl: String? = null,
+    onOpenQr: ((String) -> Unit)? = null,
+    onDismissQr: () -> Unit = {},
     onBack: () -> Unit,
 ) {
     val nextFocus = remember { FocusRequester() }
+    val qrButtonFocus = remember { FocusRequester() }
     val backFocus = remember { FocusRequester() }
     val trimmedTrace = remember(liveTrace) { liveTrace.trim() }
     val hasReport = report != null
@@ -113,6 +199,7 @@ internal fun FeedbackContent(
     }
 
     var page by remember(report?.id, trimmedTrace) { mutableIntStateOf(0) }
+    var hadQrDialog by remember { mutableStateOf(false) }
 
     BoxWithConstraints(
         Modifier
@@ -238,8 +325,9 @@ internal fun FeedbackContent(
                     onClick = { page = (safePage + 1).coerceAtMost(pages.lastIndex) },
                 )
                 PillButton(
-                    text = stringResource(R.string.lc_diag_copy),
-                    onClick = { onCopy?.invoke(fullCopyText) },
+                    text = stringResource(R.string.lc_diag_qr),
+                    modifier = Modifier.focusRequester(qrButtonFocus),
+                    onClick = { onOpenQr?.invoke(fullCopyText) },
                 )
                 Spacer(Modifier.weight(1f))
                 PillButton(
@@ -252,9 +340,123 @@ internal fun FeedbackContent(
             }
         }
 
+        if (qrUrl != null) {
+            LogQrDialog(url = qrUrl, onDismiss = onDismissQr)
+        }
+
         LaunchedEffect(pages.size > 1) {
-            runCatching {
-                if (pages.size > 1) nextFocus.requestFocus() else backFocus.requestFocus()
+            if (qrUrl == null) {
+                runCatching {
+                    if (pages.size > 1) nextFocus.requestFocus() else backFocus.requestFocus()
+                }
+            }
+        }
+
+        LaunchedEffect(qrUrl) {
+            if (qrUrl != null) {
+                hadQrDialog = true
+            } else if (hadQrDialog) {
+                hadQrDialog = false
+                runCatching { qrButtonFocus.requestFocus() }
+            }
+        }
+    }
+}
+
+@Composable
+private fun LogQrDialog(url: String, onDismiss: () -> Unit) {
+    val closeFocus = remember { FocusRequester() }
+    val matrix = remember(url) { runCatching { QrCode.encode(url) }.getOrNull() }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(
+            dismissOnBackPress = true,
+            dismissOnClickOutside = true,
+            usePlatformDefaultWidth = false,
+        ),
+    ) {
+        Column(
+            modifier = Modifier
+                .widthIn(min = 340.dp, max = 460.dp)
+                .clip(RoundedCornerShape(24.dp))
+                .background(Tv.Surface)
+                .border(1.dp, Tv.Stroke, RoundedCornerShape(24.dp))
+                .onPreviewKeyEvent { ev ->
+                    if (ev.type == KeyEventType.KeyDown && (ev.key == Key.Back || ev.key == Key.Escape)) {
+                        onDismiss()
+                        true
+                    } else {
+                        false
+                    }
+                }
+                .padding(horizontal = 28.dp, vertical = 22.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            if (matrix != null) {
+                Box(
+                    modifier = Modifier
+                        .size(240.dp)
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(Color.White),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    QrCodeCanvas(matrix = matrix, modifier = Modifier.fillMaxSize())
+                }
+                Spacer(Modifier.height(16.dp))
+            }
+
+            Text(
+                text = stringResource(R.string.lc_diag_qr_hint),
+                style = Tv.Body.copy(color = Tv.TextPrimary),
+                textAlign = TextAlign.Center,
+            )
+            Spacer(Modifier.height(8.dp))
+            Text(
+                text = url,
+                color = Tv.TextSecondary,
+                fontFamily = FontFamily.Monospace,
+                fontSize = 13.sp,
+                lineHeight = 18.sp,
+                textAlign = TextAlign.Center,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Spacer(Modifier.height(18.dp))
+            PillButton(
+                text = stringResource(R.string.lc_diag_qr_close),
+                emphasized = true,
+                modifier = Modifier.focusRequester(closeFocus),
+                onClick = onDismiss,
+            )
+        }
+    }
+
+    LaunchedEffect(url) {
+        runCatching { closeFocus.requestFocus() }
+    }
+}
+
+@Composable
+private fun QrCodeCanvas(matrix: QrCode.Matrix, modifier: Modifier = Modifier) {
+    Canvas(modifier) {
+        val quietZone = 4
+        val totalModules = matrix.size + quietZone * 2
+        val sidePx = minOf(size.width, size.height)
+        val modulePx = floor(sidePx / totalModules).coerceAtLeast(1f)
+        val gridPx = modulePx * totalModules
+        val originX = floor((size.width - gridPx) / 2f)
+        val originY = floor((size.height - gridPx) / 2f)
+
+        drawRect(color = Color.White, size = size)
+        val cell = Size(modulePx, modulePx)
+        for (r in 0 until matrix.size) {
+            val y = originY + (r + quietZone) * modulePx
+            for (c in 0 until matrix.size) {
+                if (matrix[r, c]) {
+                    val x = originX + (c + quietZone) * modulePx
+                    drawRect(color = Color.Black, topLeft = Offset(x, y), size = cell)
+                }
             }
         }
     }

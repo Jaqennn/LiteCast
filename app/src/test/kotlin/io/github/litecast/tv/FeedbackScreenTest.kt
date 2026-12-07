@@ -5,6 +5,9 @@
 
 package io.github.litecast.tv
 
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
@@ -14,6 +17,7 @@ import androidx.compose.ui.test.performClick
 import io.github.litecast.DeviceInfo
 import io.github.litecast.diagnostics.DiagnosticReport
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -52,7 +56,7 @@ class FeedbackScreenTest {
 
     @Test
     fun emptyRecordsShowPlaceholderAndDeviceDetails() {
-        var copied: String? = null
+        var shared: String? = null
         var backed = false
         compose.setContent {
             LiteCastTheme {
@@ -60,7 +64,7 @@ class FeedbackScreenTest {
                     info = sampleInfo,
                     report = null,
                     liveTrace = "",
-                    onCopy = { copied = it },
+                    onOpenQr = { shared = it },
                     onBack = { backed = true },
                 )
             }
@@ -71,15 +75,15 @@ class FeedbackScreenTest {
         compose.onNodeWithText("上一页").assertIsNotEnabled()
         compose.onNodeWithText("下一页").assertIsNotEnabled()
 
-        compose.onNodeWithText("复制完整记录").performClick()
-        assertTrue(copied.orEmpty().contains("BRAVIA 4K GB ATV3"))
+        compose.onNodeWithText("扫码获取日志").performClick()
+        assertTrue(shared.orEmpty().contains("BRAVIA 4K GB ATV3"))
 
         compose.onNodeWithText("返回").performClick()
         assertTrue(backed)
     }
 
     @Test
-    fun diagnosticReportPaginatesAndCopiesFullRecord() {
+    fun diagnosticReportPaginatesAndSharesFullRecord() {
         val longDetail = (1..30).joinToString("\n") { "stage.$it event detail line" }
         val report = DiagnosticReport(
             id = "abcd1234",
@@ -89,14 +93,14 @@ class FeedbackScreenTest {
             device = "Sony / BRAVIA 4K GB ATV3",
             detail = longDetail,
         )
-        var copied: String? = null
+        var shared: String? = null
         compose.setContent {
             LiteCastTheme {
                 FeedbackContent(
                     info = sampleInfo,
                     report = report,
                     liveTrace = "mirror.gate.open",
-                    onCopy = { copied = it },
+                    onOpenQr = { shared = it },
                     onBack = {},
                 )
             }
@@ -111,10 +115,36 @@ class FeedbackScreenTest {
         compose.onNodeWithText("上一页").performClick()
         compose.onNodeWithText("上一页").assertIsNotEnabled()
 
-        compose.onNodeWithText("复制完整记录").performClick()
-        assertTrue(copied.orEmpty().contains("LC-AIRPLAY-LAST-RUN"))
-        assertTrue(copied.orEmpty().contains("stage.30"))
-        assertTrue(copied.orEmpty().contains("mirror.gate.open"))
+        compose.onNodeWithText("扫码获取日志").performClick()
+        assertTrue(shared.orEmpty().contains("LC-AIRPLAY-LAST-RUN"))
+        assertTrue(shared.orEmpty().contains("stage.30"))
+        assertTrue(shared.orEmpty().contains("mirror.gate.open"))
+    }
+
+    @Test
+    fun qrDialogShowsUrlAndDismissesOnClose() {
+        var qrUrl by mutableStateOf<String?>(null)
+        val expectedUrl = "http://192.168.1.25:48123/log/a1b2c3d4"
+        compose.setContent {
+            LiteCastTheme {
+                FeedbackContent(
+                    info = sampleInfo,
+                    report = null,
+                    liveTrace = "mirror.gate.open",
+                    qrUrl = qrUrl,
+                    onOpenQr = { qrUrl = expectedUrl },
+                    onDismissQr = { qrUrl = null },
+                    onBack = {},
+                )
+            }
+        }
+
+        compose.onNodeWithText("扫码获取日志").performClick()
+        compose.onNodeWithText("手机连接同一 Wi-Fi，扫码即可一键复制全部日志").assertIsDisplayed()
+        compose.onNodeWithText(expectedUrl).assertIsDisplayed()
+
+        compose.onNodeWithText("关闭").performClick()
+        assertNull(qrUrl)
     }
 
     @Test
@@ -125,7 +155,7 @@ class FeedbackScreenTest {
                     info = sampleInfo,
                     report = null,
                     liveTrace = "mirror.session.start\nmirror.gate.open",
-                    onCopy = {},
+                    onOpenQr = {},
                     onBack = {},
                 )
             }

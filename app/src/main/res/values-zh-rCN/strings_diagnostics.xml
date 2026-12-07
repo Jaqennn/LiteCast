@@ -1,7 +1,7 @@
 <resources>
     <string name="lc_diag_title">故障记录</string>
     <string name="lc_diag_page">故障记录 · 第 %1$d / %2$d 页</string>
-    <string name="lc_diag_photo">可用手机拍下各页，附上出错前的操作，发到 GitHub Issue 或在社媒私信轻投作者。记录仅保存在电视上。</string>
+    <string name="lc_diag_photo">可点下方「扫码获取日志」复制到手机，也可直接逐页拍照反馈，发到 github.com/Jaqennn/LiteCast/issues 或在社媒私信轻投作者。记录仅保存在电视上。</string>
     <string name="lc_diag_native">苹果投屏的底层组件加载失败。普通视频投屏可在条件允许时继续使用。下方错误需要开发者进一步检查。</string>
     <string name="lc_diag_interrupted">上次启动没有完成，应用可能发生崩溃或被结束。未获取完整崩溃日志，下方显示最后记录到的步骤。</string>
     <string name="lc_diag_crash">应用退出前保存了一条错误记录。拍照保留后，可以尝试重新打开。</string>
@@ -9,8 +9,11 @@
     <string name="lc_diag_empty">尚无故障记录。反馈时可附上这些设备信息、出错前的操作和电视上的表现。</string>
     <string name="lc_diag_previous">上一页</string>
     <string name="lc_diag_next">下一页</string>
-    <string name="lc_diag_copy">复制完整记录</string>
-    <string name="lc_diag_copied">完整记录已复制</string>
+    <string name="lc_diag_qr">扫码获取日志</string>
+    <string name="lc_diag_qr_hint">手机连接同一 Wi-Fi，扫码即可一键复制全部日志</string>
+    <string name="lc_diag_qr_close">关闭</string>
+    <string name="lc_diag_qr_no_network">未检测到局域网连接，请直接拍照反馈</string>
+    <string name="lc_diag_qr_start_failed">局域网服务启动失败，请直接拍照反馈</string>
     <string name="lc_diag_retry">尝试打开轻投</string>
     <string name="lc_diag_stages">上次运行保存的 AirPlay 阶段记录。这里没有完整崩溃堆栈，正常结束进程也可能留下记录。</string>
 </resources>

@@ -1,7 +1,7 @@
 <resources>
     <string name="lc_diag_title">Diagnostic report</string>
     <string name="lc_diag_page">Diagnostic report · %1$d / %2$d</string>
-    <string name="lc_diag_photo">Photograph each page and share it with the steps that caused the problem in a GitHub issue or a private message to the LiteCast author. Reports stay on the TV.</string>
+    <string name="lc_diag_photo">Select “Scan for logs” below to copy on your phone, or photograph each page and share it with the steps that caused the problem at github.com/Jaqennn/LiteCast/issues or a private message to the LiteCast author. Reports stay on the TV.</string>
     <string name="lc_diag_native">AirPlay could not load its native component. DLNA can continue if available. The technical error below needs developer review.</string>
     <string name="lc_diag_interrupted">The previous startup did not finish. The process may have crashed or been ended. No complete crash log is available; the last recorded stage appears below.</string>
     <string name="lc_diag_crash">An error was saved before the app exited. Photograph this report before trying again.</string>
@@ -9,8 +9,11 @@
     <string name="lc_diag_empty">No error has been saved. Include these device details, what you did, and what appeared on the TV in your feedback.</string>
     <string name="lc_diag_previous">Previous</string>
     <string name="lc_diag_next">Next</string>
-    <string name="lc_diag_copy">Copy report</string>
-    <string name="lc_diag_copied">Report copied</string>
+    <string name="lc_diag_qr">Scan for logs</string>
+    <string name="lc_diag_qr_hint">Connect your phone to the same Wi-Fi and scan to copy all logs</string>
+    <string name="lc_diag_qr_close">Close</string>
+    <string name="lc_diag_qr_no_network">No local network detected. Please photograph the screen instead.</string>
+    <string name="lc_diag_qr_start_failed">Could not start local sharing. Please photograph the screen instead.</string>
     <string name="lc_diag_retry">Try opening LiteCast</string>
     <string name="lc_diag_stages">Saved AirPlay stages from the previous process. This is not a crash stack; normal process termination may also leave a record.</string>
 </resources>
