@@ -1,7 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="lc_app_name">轻投</string>
-    <string name="lc_tagline">免费、无广告的电视投屏</string>
     <string name="lc_device_label">在手机上选择这个名字</string>
     <string name="lc_back_to_cast">回到投屏</string>
     <string name="lc_action_rename">改名</string>

@@ -2,7 +2,6 @@
 <!-- LiteCast front-end strings (English). Chinese lives in values-zh-rCN. -->
 <resources>
     <string name="lc_app_name">LiteCast</string>
-    <string name="lc_tagline">Free, ad-free casting for this TV</string>
     <string name="lc_device_label">Pick this name on your phone</string>
     <string name="lc_back_to_cast">Back to cast</string>
     <string name="lc_action_rename">Rename</string>

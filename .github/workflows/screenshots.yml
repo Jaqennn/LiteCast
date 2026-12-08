@@ -1,0 +1,49 @@
+name: Screenshots
+
+# Refreshes the TV UI screenshots in docs/screenshots/*.png via Robolectric + Roborazzi
+# (./gradlew testDebugUnitTest -Pscreenshots), commits any updates back to the branch, and
+# uploads the rendered PNGs as a workflow artifact. Triggered manually from the Actions tab.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: screenshots
+  cancel-in-progress: false
+
+jobs:
+  screenshots:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+
+      - uses: actions/setup-java@v6
+        with:
+          distribution: zulu
+          java-version: "21"
+          cache: gradle
+
+      - name: Render screenshots
+        run: ./gradlew --stacktrace testDebugUnitTest -Pscreenshots
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: screenshots
+          path: docs/screenshots/*.png
+
+      - name: Commit and push updated screenshots
+        run: |
+          git add -- 'docs/screenshots/*.png'
+          if git diff --cached --quiet; then
+            echo "No screenshot changes."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "docs: refresh screenshots"
+          git push

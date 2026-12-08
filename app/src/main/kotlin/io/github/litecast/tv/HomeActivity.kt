@@ -282,8 +282,7 @@ internal fun HomeContent(
                 }
                 Spacer(Modifier.width(12.dp))
                 Text(stringResource(R.string.lc_app_name), style = Tv.Label.copy(fontSize = Tv.Body.fontSize))
-                Spacer(Modifier.width(12.dp))
-                Text(stringResource(R.string.lc_tagline), style = Tv.Caption, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                Spacer(Modifier.weight(1f))
                 if (ui.sessionActive) {
                     PillButton(stringResource(R.string.lc_back_to_cast), Icons.Rounded.PlayCircle, Modifier.focusRequester(castFocus), emphasized = true, onClick = onBackToCast)
                     Spacer(Modifier.width(12.dp))
