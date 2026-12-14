@@ -51,7 +51,7 @@ public final class SsdpServer implements AutoCloseable {
             // Another app holds 1900 without SO_REUSEADDR: we can still announce, just not answer searches.
             canListen = false;
             bound = new MulticastSocket(new InetSocketAddress(address, 0));
-            log.accept("SSDP port 1900 busy; announcing only");
+            log.accept("SSDP port 1900 busy; announcing only: " + busy);
         }
         socket = bound;
         listening = canListen;
@@ -109,8 +109,8 @@ public final class SsdpServer implements AutoCloseable {
                         finally { synchronized (this) { pendingSearches--; } }
                     }, ThreadLocalRandom.current().nextInt(10, Math.max(11, Math.min(search.mx, 2) * 500)), TimeUnit.MILLISECONDS);
                 } catch (IOException e) {
-                    if (!closed) log.accept("SSDP receive failed");
-                } catch (RejectedExecutionException ignored) { }
+                    if (!closed) log.accept("SSDP receive failed: " + e);
+                } catch (RejectedExecutionException e) { if (!closed) log.accept("SSDP scheduling failed: " + e); }
             }
         }, "dlna-ssdp");
         t.setDaemon(true);
@@ -152,12 +152,12 @@ public final class SsdpServer implements AutoCloseable {
         try {
             byte[] bytes = value.getBytes(StandardCharsets.US_ASCII);
             socket.send(new DatagramPacket(bytes, bytes.length, peer, port));
-        } catch (IOException ignored) { }
+        } catch (IOException e) { if (!closed) log.accept("SSDP send failed: " + e); }
     }
 
     @Override public void close() {
         if (closed) return;
-        try { announce("ssdp:byebye"); } catch (RuntimeException ignored) { }
+        try { announce("ssdp:byebye"); } catch (RuntimeException e) { log.accept("SSDP shutdown announcement failed: " + e); }
         closed = true;
         scheduler.shutdownNow();
         socket.close();

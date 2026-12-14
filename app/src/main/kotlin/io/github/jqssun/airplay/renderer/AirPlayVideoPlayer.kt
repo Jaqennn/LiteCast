@@ -63,6 +63,7 @@ class AirPlayVideoPlayer(private val context: Context) {
     var onPlaybackInfo: ((PlaybackSnapshot) -> Unit)? = null
     var onVideoSize: ((width: Int, height: Int, aspect: Float) -> Unit)? = null
     var onTitle: ((String?) -> Unit)? = null
+    var onMetadata: ((MediaMetadata) -> Unit)? = null
     var onTracksChanged: ((VideoTracksState) -> Unit)? = null
     var onCues: ((List<SubtitleCue>) -> Unit)? = null
     var onEnded: (() -> Unit)? = null
@@ -91,6 +92,7 @@ class AirPlayVideoPlayer(private val context: Context) {
         }
         override fun onMediaMetadataChanged(mediaMetadata: MediaMetadata) {
             onTitle?.invoke(mediaMetadata.title?.toString())
+            onMetadata?.invoke(mediaMetadata)
         }
         override fun onVideoSizeChanged(videoSize: VideoSize) {
             if (videoSize.width <= 0 || videoSize.height <= 0) return
@@ -329,6 +331,7 @@ class AirPlayVideoPlayer(private val context: Context) {
                 audioTracks = audioItems,
                 subtitleTracks = subtitleItems,
                 subtitlesDisabled = subtitlesDisabled,
+                audioOnly = audioItems.isNotEmpty() && !tracks.containsType(C.TRACK_TYPE_VIDEO),
             )
         )
     }

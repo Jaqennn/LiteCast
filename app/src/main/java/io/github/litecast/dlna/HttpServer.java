@@ -70,8 +70,8 @@ public final class HttpServer implements AutoCloseable {
                 try {
                     Socket client = socket.accept();
                     try { workers.execute(() -> handle(client)); }
-                    catch (RejectedExecutionException busy) { client.close(); }
-                } catch (IOException e) { if (!closed) log.accept("DLNA accept failed: " + e.getClass().getSimpleName()); }
+                    catch (RejectedExecutionException busy) { if (!closed) log.accept("DLNA request rejected: " + busy); client.close(); }
+                } catch (IOException e) { if (!closed) log.accept("DLNA accept failed: " + e); }
             }
         }, "dlna-http");
         t.setDaemon(true);
@@ -82,7 +82,10 @@ public final class HttpServer implements AutoCloseable {
         try (client) {
             client.setSoTimeout(8000);
             Request r;
-            try { r = read(client); } catch (Exception invalid) { send(client, 400, Map.of(), "text/plain", "Bad request"); return; }
+            try { r = read(client); } catch (Exception invalid) {
+                log.accept("DLNA request HTTP=400: " + invalid);
+                send(client, 400, Map.of(), "text/plain", "Bad request"); return;
+            }
             if (r.method.equals("GET") || r.method.equals("HEAD")) {
                 boolean head = r.method.equals("HEAD");
                 if (r.path.equals("/description.xml") || r.path.equals("/")) {
@@ -94,10 +97,16 @@ public final class HttpServer implements AutoCloseable {
                     }
                 } else if (r.path.startsWith("/service/") && r.path.endsWith(".xml") && Dlna.SERVICES.contains(r.path.substring(9, r.path.length() - 4))) {
                     send(client, 200, Map.of(), "text/xml; charset=\"utf-8\"", Dlna.scpd(r.path.substring(9, r.path.length() - 4)), head);
-                } else send(client, 404, Map.of(), "text/plain", "Not found", head);
+                } else {
+                    log.accept("DLNA description HTTP=404: " + r.path);
+                    send(client, 404, Map.of(), "text/plain", "Not found", head);
+                }
             } else if (r.method.equals("POST") && r.path.startsWith("/control/")) {
                 String service = r.path.substring(9);
-                if (!Dlna.SERVICES.contains(service)) { send(client, 404, Map.of(), "text/plain", "Not found"); return; }
+                if (!Dlna.SERVICES.contains(service)) {
+                    log.accept("DLNA control HTTP=404: " + service);
+                    send(client, 404, Map.of(), "text/plain", "Not found"); return;
+                }
                 String name = "Unknown";
                 try {
                     var action = Xml.soapAction(r.body);
@@ -117,15 +126,21 @@ public final class HttpServer implements AutoCloseable {
                     send(client, 200, Map.of("EXT", ""), "text/xml; charset=\"utf-8\"", Dlna.response(service, name, response));
                     if (!name.startsWith("Get") && !name.equals("ListPresets")) publish(service);
                 } catch (Dlna.Fault f) {
+                    log.accept("DLNA " + service + "/" + name + " HTTP=500 UPnP=" + f.code + ": " + f);
                     send(client, 500, Map.of("EXT", ""), "text/xml; charset=\"utf-8\"", Dlna.fault(f.code, f.getMessage()));
                 } catch (Exception e) {
-                    log.accept("DLNA " + name + " failed: " + e.getClass().getSimpleName());
+                    log.accept("DLNA " + service + "/" + name + " HTTP=500 UPnP=501: " + e);
                     send(client, 500, Map.of("EXT", ""), "text/xml; charset=\"utf-8\"", Dlna.fault(501, "Action Failed"));
                 }
             } else if ((r.method.equals("SUBSCRIBE") || r.method.equals("UNSUBSCRIBE")) && r.path.startsWith("/event/")) {
                 subscribe(client, r);
-            } else send(client, 405, Map.of("Allow", "GET, HEAD, POST, SUBSCRIBE, UNSUBSCRIBE"), "text/plain", "Method not allowed");
-        } catch (Exception | StackOverflowError ignored) { /* Peer can disconnect or send malformed nested requests. */ }
+            } else {
+                log.accept("DLNA method HTTP=405: " + r.method);
+                send(client, 405, Map.of("Allow", "GET, HEAD, POST, SUBSCRIBE, UNSUBSCRIBE"), "text/plain", "Method not allowed");
+            }
+        } catch (Exception | StackOverflowError error) {
+            if (!closed) log.accept("DLNA request failed: " + error);
+        }
     }
 
     private static boolean acceptsXml(Request r) {
@@ -152,11 +167,17 @@ public final class HttpServer implements AutoCloseable {
 
     private void subscribe(Socket client, Request r) throws Exception {
         String service = r.path.substring(7), sid = r.headers.get("sid");
-        if (!Dlna.SERVICES.contains(service)) { send(client, 404, Map.of(), "text/plain", "Not found"); return; }
+        if (!Dlna.SERVICES.contains(service)) {
+            log.accept("DLNA event service HTTP=404: " + service);
+            send(client, 404, Map.of(), "text/plain", "Not found"); return;
+        }
         subscriptions.values().removeIf(s -> s.expires < System.nanoTime());
         if (r.method.equals("UNSUBSCRIBE")) {
             Subscription s = sid == null ? null : subscriptions.get(sid);
-            if (s == null || !s.peer.equals(r.peer) || !s.service.equals(service)) { send(client, 412, Map.of(), "text/plain", "Invalid subscription"); return; }
+            if (s == null || !s.peer.equals(r.peer) || !s.service.equals(service)) {
+                log.accept("DLNA unsubscribe HTTP=412: invalid subscription");
+                send(client, 412, Map.of(), "text/plain", "Invalid subscription"); return;
+            }
             subscriptions.remove(sid); send(client, 200, Map.of(), "text/plain", ""); return;
         }
         int seconds = 1800;
@@ -166,7 +187,10 @@ public final class HttpServer implements AutoCloseable {
         Subscription s;
         if (sid != null) {
             s = subscriptions.get(sid);
-            if (s == null || !s.peer.equals(r.peer) || !s.service.equals(service)) { send(client, 412, Map.of(), "text/plain", "Invalid subscription"); return; }
+            if (s == null || !s.peer.equals(r.peer) || !s.service.equals(service)) {
+                log.accept("DLNA renew HTTP=412: invalid subscription");
+                send(client, 412, Map.of(), "text/plain", "Invalid subscription"); return;
+            }
             s.renew(seconds);
         } else {
             try {
@@ -181,7 +205,10 @@ public final class HttpServer implements AutoCloseable {
                     throw new IllegalArgumentException();
                 }
                 s = new Subscription(service, uri, r.peer, seconds);
-            } catch (Exception e) { send(client, 412, Map.of(), "text/plain", "Invalid callback"); return; }
+            } catch (Exception e) {
+                log.accept("DLNA subscription HTTP=412: " + e);
+                send(client, 412, Map.of(), "text/plain", "Invalid callback"); return;
+            }
         }
         send(client, 200, Map.of("SID", s.id, "TIMEOUT", "Second-" + seconds), "text/plain", "");
         if (sid == null) {
@@ -207,7 +234,8 @@ public final class HttpServer implements AutoCloseable {
                     if (s.ready && s.service.equals(service)) notifyOne(s);
                 }
             });
-        } catch (RejectedExecutionException ignored) {
+        } catch (RejectedExecutionException e) {
+            if (!closed) log.accept("DLNA event publication failed: " + e);
             pendingPublish.remove(service);
         }
     }
@@ -233,9 +261,13 @@ public final class HttpServer implements AutoCloseable {
                 connection.getOutputStream().flush();
                 String status = line(new BufferedInputStream(connection.getInputStream()), 1024);
                 s.failures = 0;
-                if (status == null || !status.matches("HTTP/1\\.[01] 2\\d\\d.*")) subscriptions.remove(s.id);
+                if (status == null || !status.matches("HTTP/1\\.[01] 2\\d\\d.*")) {
+                    log.accept("DLNA event response: " + status);
+                    subscriptions.remove(s.id);
+                }
             }
-        } catch (Exception ignored) {
+        } catch (Exception e) {
+            if (!closed) log.accept("DLNA event delivery failed: " + e);
             if (++s.failures >= 3) subscriptions.remove(s.id);
         }
     }
@@ -351,7 +383,7 @@ public final class HttpServer implements AutoCloseable {
 
     @Override public void close() {
         closed = true;
-        try { socket.close(); } catch (IOException ignored) { }
+        try { socket.close(); } catch (IOException e) { log.accept("DLNA listener close failed: " + e); }
         workers.shutdownNow();
         events.shutdownNow();
         subscriptions.clear();

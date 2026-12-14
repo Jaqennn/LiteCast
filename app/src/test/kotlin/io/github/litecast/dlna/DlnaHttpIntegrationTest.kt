@@ -23,6 +23,7 @@ import org.junit.Test
 class DlnaHttpIntegrationTest {
     private val loopback = InetAddress.getByName("127.0.0.1")
     private val calls = CopyOnWriteArrayList<String>()
+    private val logs = CopyOnWriteArrayList<String>()
     private lateinit var server: HttpServer
     private lateinit var av: AvTransport
 
@@ -40,14 +41,14 @@ class DlnaHttpIntegrationTest {
             override fun cancel(task: Runnable) {}
         }
         var serverRef: HttpServer? = null
-        av = AvTransport(host, scheduler, { 0L }, {}, { serverRef?.publish() })
+        av = AvTransport(host, scheduler, { 0L }, { logs += it }, { serverRef?.publish() })
         val controller = object : Dlna.Controller {
             override fun action(service: String, action: String, args: Map<String, String>): Map<String, String> =
                 if (service == Dlna.AV) av.action(action, args) else Dlna.values("CurrentVolume", "30")
             override fun event(service: String): Map<String, String> =
                 if (service == Dlna.AV) av.eventValues() else Dlna.values("Volume", "30")
         }
-        server = HttpServer(loopback, 0, "test-uuid", { "客厅电视 · 轻投" }, "0.1.0", controller) {}
+        server = HttpServer(loopback, 0, "test-uuid", { "客厅电视 · 轻投" }, "0.1.0", controller) { logs += it }
         serverRef = server
         server.start()
     }
@@ -127,6 +128,39 @@ class DlnaHttpIntegrationTest {
         val (missing, missingBody) = soap("SetAVTransportURI", "<InstanceID>0</InstanceID>", null)
         assertEquals(500, missing)
         assertTrue(missingBody.contains("<errorCode>402</errorCode>"))
+        assertTrue(logs.any { it.contains("SetAVTransportURI HTTP=500 UPnP=402") })
+    }
+
+    @Test
+    fun senderArtworkAndTrackDetailsSurviveSoapAndDidlEscaping() {
+        val url = "https://music.example/cover?album=A%26B&size=600"
+        val escaped = Xml.escape(url)
+        for (content in listOf(escaped, Xml.escape(escaped), "<![CDATA[$escaped]]>")) {
+            val meta = """<item xmlns:dc="urn:dc" xmlns:upnp="urn:upnp"><dc:title>晚风</dc:title>""" +
+                "<upnp:artist>歌手</upnp:artist><desc>${"x".repeat(1000)}</desc><upnp:albumArtURI>$content</upnp:albumArtURI></item>"
+            val (status, _) = soap("SetAVTransportURI", "<CurrentURI>https://music.example/track.mp3</CurrentURI>" +
+                "<CurrentURIMetaData>${Xml.escape(meta)}</CurrentURIMetaData>", null)
+            assertEquals(200, status)
+            assertEquals(meta, av.metadata)
+            assertEquals(DlnaTrackMetadata("晚风", "歌手", "", url), av.trackMetadata)
+            assertTrue(logs.contains("DLNA SetAVTransportURI CurrentURIMetaData=" + meta.take(1000)))
+            assertTrue(logs.contains("DLNA title=晚风 artist=歌手 albumArtURI=$url"))
+        }
+        assertEquals(1, calls.count { it.startsWith("load:") })
+    }
+
+    @Test
+    fun malformedAndEmptyMetadataAreVisibleWithoutInterruptingTheLoad() {
+        for (meta in listOf("<item>", "")) {
+            val result = soap("SetAVTransportURI", "<CurrentURI>http://music.example/song.mp3</CurrentURI>" +
+                "<CurrentURIMetaData>${Xml.escape(meta)}</CurrentURIMetaData>", null)
+            assertEquals(200, result.first)
+            assertEquals("", av.trackMetadata.albumArtUri)
+        }
+        assertTrue(logs.any { it.contains("DIDL XML failed: org.xml.sax.SAXParseException") })
+        assertTrue(logs.any { it.endsWith("albumArtURI=empty") })
+        assertTrue(logs.any { it.endsWith("CurrentURIMetaData=empty") })
+        assertEquals(1, calls.count { it.startsWith("load:") })
     }
 
     @Test

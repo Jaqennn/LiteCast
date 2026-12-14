@@ -14,12 +14,12 @@
     <string name="lc_status_dlna_starting">DLNA starting…</string>
     <string name="lc_status_dlna_off">DLNA off</string>
     <string name="lc_status_dlna_error">DLNA: no network</string>
-    <string name="lc_status_ip">IP %1$s</string>
+    <string name="lc_status_ip">Local IP</string>
 
     <string name="lc_card_apple_title">iPhone · iPad · Mac</string>
-    <string name="lc_card_apple_body">Control Center → Screen Mirroring → pick the name above. Photos and Safari videos also have an AirPlay button.</string>
+    <string name="lc_card_apple_body">Control Center → Screen Mirroring → select “%1$s”.\nIn Photos and Safari, tap AirPlay on the video.</string>
     <string name="lc_card_apps_title">Video apps</string>
-    <string name="lc_card_apps_body">While a video plays, tap the TV / Cast icon → pick the name above. Works on Android and iPhone.</string>
+    <string name="lc_card_apps_body">Tap TV / Cast on the video → select “%1$s”.\nWorks on Android and iPhone.</string>
 
     <string name="lc_receiver_paused">Receiving is paused</string>
     <string name="lc_receiver_paused_body">Phones cannot find this TV until it is started again.</string>
@@ -54,23 +54,20 @@
     <string name="lc_setting_advanced">Advanced</string>
     <string name="lc_setting_advanced_desc">Decoder, resolution, audio latency, logs</string>
     <string name="lc_setting_about">About</string>
-    <string name="lc_about_body">Version %1$s · GPL-3.0\n\nAirPlay: jqssun/android-airplay-server and UxPlay.\nDLNA: ported from 小狗便利店投屏 (puppy-store-cast).\nTV behaviour inspired by sony-airplay-tv and SonyCast-AndroidTV.\n\nNo accounts, no ads, no time limits. Everything stays on your home network.</string>
+    <string name="lc_about_body">Version %1$s · GPL-3.0\n\nAirPlay: jqssun/android-airplay-server and UxPlay.\nDLNA: ported from 小狗便利店投屏 (puppy-store-cast).\nTV behaviour inspired by sony-airplay-tv and SonyCast-AndroidTV.\n\nNo accounts, no ads, no time limits. Casting uses your local network. Online lyrics lookups send only track information.</string>
 
     <string name="lc_player_preparing">Preparing video…</string>
     <string name="lc_player_live">LIVE</string>
     <string name="lc_player_mirroring">Screen mirroring</string>
     <string name="lc_player_back_again">Press Back again to disconnect</string>
-    <string name="lc_player_music">Playing via AirPlay</string>
+    <string name="lc_player_music">AirPlay audio · %1$s</string>
     <string name="lc_player_pin">Enter this code on your device</string>
 
     <string name="lc_key_ok">OK</string>
     <string name="lc_key_back">Back</string>
-    <string name="lc_key_back_twice">Back ×2</string>
     <string name="lc_key_seek">Seek (hold to speed up)</string>
     <string name="lc_key_pause">Play / pause</string>
     <string name="lc_key_exit">Exit</string>
-    <string name="lc_key_tracks">Previous / next</string>
-    <string name="lc_key_disconnect">Disconnect</string>
     <string name="lc_key_tracks_menu">↓ / Menu</string>
     <string name="lc_key_audio_subtitles">Audio / subtitles</string>
     <string name="lc_track_menu_title">Audio &amp; subtitles</string>
@@ -97,7 +94,7 @@
     <string name="lc_feedback_body">If LiteCast crashes or casting fails, select “Scan for logs” below to copy on your phone, or photograph each page.</string>
     <string name="lc_feedback_channels">Send to github.com/Jaqennn/LiteCast/issues or message the LiteCast author.</string>
     <string name="lc_diag_no_records">No diagnostic records</string>
-    <string name="lc_diag_no_records_with_stages">No diagnostic records · Current AirPlay stages</string>
+    <string name="lc_diag_no_records_with_stages">No fault recorded · Current casting logs</string>
     <string name="lc_feedback_brand">Brand</string>
     <string name="lc_feedback_model">Model</string>
     <string name="lc_feedback_android">Android</string>
@@ -106,4 +103,16 @@
     <string name="lc_setting_feedback_desc">View diagnostic reports and device details, scan or photograph to share</string>
     <string name="lc_error_feedback_hint">Can\'t cast? Tell us: LiteCast home screen → Feedback</string>
     <string name="lc_rename_reset">Restore default name</string>
+    <string name="lc_network">Network</string>
+    <string name="lc_network_wifi">Wi-Fi connected</string>
+    <string name="lc_network_wired">Ethernet</string>
+    <string name="lc_network_lan">LAN connected</string>
+    <string name="lc_network_unavailable">Network disconnected</string>
+    <string name="lc_setting_online_lyrics">Match lyrics online</string>
+    <string name="lc_setting_online_lyrics_desc">Look up public lyrics by song title. Only track information is sent.</string>
+    <string name="lc_music_dlna">DLNA audio</string>
+    <string name="lc_music_playing">Playing</string>
+    <string name="lc_music_paused">Paused</string>
+    <string name="lc_music_progress">Playback progress</string>
+    <string name="lc_music_art">Album cover</string>
 </resources>

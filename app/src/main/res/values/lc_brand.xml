@@ -1,0 +1,4 @@
+<resources>
+    <item type="mipmap" name="ic_launcher">@mipmap/lc_ic_launcher</item>
+    <item type="drawable" name="banner">@drawable/lc_banner</item>
+</resources>

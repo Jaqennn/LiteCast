@@ -81,7 +81,8 @@ class ScreenshotTest {
 
     @Test
     fun settings() = shot("settings") {
-        SettingsContent(SettingsUi(receiverOn = true, dlna = true, boot = true, canPopUp = false, pin = false, version = "0.1.0"),
+        SettingsContent(SettingsUi(receiverOn = true, dlna = true, boot = true, canPopUp = false, pin = false, version = "0.2.9",
+            ip = "192.168.1.20", networkType = android.net.ConnectivityManager.TYPE_WIFI),
             {}, {}, {}, {}, {}, {}, {})
     }
 
@@ -131,8 +132,22 @@ class ScreenshotTest {
     fun music() = shot("player-music") {
         MusicContent(
             track = TrackInfo(title = "夏夜晚风", artist = "示例歌手", album = "示例专辑", coverArt = fakeCover()),
-            position = 95_000, duration = 269_000, playing = true, backHint = false,
+            position = 95_000, duration = 269_000, playing = true, source = "AirPlay 音频 · 轻投",
         )
+    }
+
+    @Test
+    fun musicWithoutCover() = shot("player-music-no-cover") {
+        MusicContent(track = TrackInfo(title = "夏夜晚风", artist = "示例歌手"),
+            position = 95_000, duration = 269_000, playing = true, source = "DLNA 音频", dlna = true)
+    }
+
+    @Test
+    fun syncedMusic() = shot("player-music-lyrics") {
+        val phrases = listOf("夜色正浓", "街灯下的影子", "把今天没说完的话留给明天的海风", "潮水退去", "天光渐亮")
+        MusicContent(track = TrackInfo(title = "夏夜晚风", artist = "示例歌手", coverArt = fakeCover()),
+            position = 24_000, duration = 181_000, playing = false, source = "DLNA 音频", dlna = true,
+            lines = phrases.mapIndexed { index, text -> io.github.litecast.lyrics.LyricLine(index * 12_000L, text) })
     }
 
     @Test

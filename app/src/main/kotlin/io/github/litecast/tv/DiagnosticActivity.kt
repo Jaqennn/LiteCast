@@ -55,15 +55,15 @@ class DiagnosticActivity : Activity() {
             null -> R.string.lc_diag_empty
             else -> R.string.lc_diag_start
         })
-        val liveTrace = Diagnostics.nativeTraceText()
-        val liveStages = if (liveTrace.isBlank()) "" else "\n\nAirPlay 当前运行阶段 / Current process stages\n$liveTrace"
+        val stages = Diagnostics.feedbackStages(Diagnostics.nativeTraceText(), Diagnostics.dlnaEvents.value)
+        val liveStages = if (stages.isEmpty()) "" else "\n\n$stages"
         val fullText = (report?.text() ?: Diagnostics.device(this)) + liveStages
         val deviceInfo = DeviceInfo.current(this)
         val deviceSummary = "${deviceInfo.brand} / ${deviceInfo.model} · ${deviceInfo.android} · LiteCast ${deviceInfo.app}"
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(36), dp(24), dp(36), dp(24))
-            setBackgroundColor(Color.rgb(11, 13, 16))
+            setBackgroundColor(Color.rgb(10, 12, 15))
         }
         counter = label(getString(R.string.lc_diag_title), 24f)
         root.addView(counter)
@@ -71,7 +71,7 @@ class DiagnosticActivity : Activity() {
         body = label("", 18f).apply {
             typeface = Typeface.MONOSPACE
             setLineSpacing(dp(3).toFloat(), 1f)
-            setBackgroundColor(Color.rgb(22, 26, 32))
+            setBackgroundColor(Color.rgb(26, 32, 38))
             setPadding(dp(16), dp(12), dp(16), dp(12))
         }
         root.addView(body, LinearLayout.LayoutParams(-1, 0, 1f))
@@ -158,7 +158,7 @@ class DiagnosticActivity : Activity() {
             gravity = Gravity.CENTER_HORIZONTAL
             setPadding(dp(28), dp(22), dp(28), dp(22))
             background = GradientDrawable().apply {
-                setColor(Color.rgb(22, 26, 32))
+                setColor(Color.rgb(26, 32, 38))
                 setStroke(dp(1), Color.rgb(46, 54, 66))
                 cornerRadius = dp(20).toFloat()
             }
@@ -180,7 +180,7 @@ class DiagnosticActivity : Activity() {
         })
         card.addView(label(server.url, 13f).apply {
             typeface = Typeface.MONOSPACE
-            setTextColor(Color.rgb(165, 177, 194))
+            setTextColor(Color.rgb(180, 191, 200))
             gravity = Gravity.CENTER
             setPadding(0, 0, 0, dp(16))
         })
@@ -250,7 +250,7 @@ class DiagnosticActivity : Activity() {
     }
 
     private fun label(value: String, size: Float) = TextView(this).apply {
-        text = value; textSize = size; setTextColor(Color.rgb(242, 244, 247))
+        text = value; textSize = size; setTextColor(Color.rgb(237, 241, 245))
         includeFontPadding = false
     }
 
@@ -258,8 +258,8 @@ class DiagnosticActivity : Activity() {
         setText(text); textSize = 14f; isAllCaps = false
         setTextColor(Color.WHITE)
         background = StateListDrawable().apply {
-            addState(intArrayOf(android.R.attr.state_focused), shape(0xFF176C54.toInt()))
-            addState(intArrayOf(), shape(0xFF2A303A.toInt()))
+            addState(intArrayOf(android.R.attr.state_focused), shape(0xFF252D33.toInt()).apply { setStroke(dp(2), 0xFFC7D2D9.toInt()) })
+            addState(intArrayOf(), shape(Color.TRANSPARENT))
         }
         setOnClickListener { action() }
     }

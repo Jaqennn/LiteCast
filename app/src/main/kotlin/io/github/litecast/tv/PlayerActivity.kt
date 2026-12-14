@@ -43,7 +43,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Check
-import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.WarningAmber
@@ -245,7 +244,7 @@ private fun PlayerSession(
             Mode.PIN -> PinView(pin.orEmpty())
             Mode.VIDEO -> VideoView(receiver, onFinish, surfaceVisible, onSurfaceView)
             Mode.MIRROR -> MirrorView(receiver, onFinish, surfaceVisible, onSurfaceReady, onSurfaceGone, onSurfaceView)
-            Mode.MUSIC -> MusicView(receiver, onFinish)
+            Mode.MUSIC -> AirPlayMusic(receiver, onFinish)
             Mode.PREPARING -> Waiting(stringResource(R.string.lc_player_preparing))
             Mode.IDLE -> Unit
         }
@@ -271,6 +270,7 @@ private fun VideoView(
     val size = svc.videoPlaybackSize.collectOr(null)
     val tracks = svc.videoTracks.collectOr(VideoTracksState())
     val cues = svc.videoCues.collectOr(emptyList())
+    val dlnaMusic = source == AirPlayService.VideoSource.DLNA && tracks.audioOnly && error == null
 
     var overlayUntil by remember { mutableLongStateOf(0L) }
     var now by remember { mutableLongStateOf(SystemClock.elapsedRealtime()) }
@@ -301,6 +301,7 @@ private fun VideoView(
 
     BackHandler {
         when {
+            dlnaMusic -> onFinish()
             trackMenuOpen -> trackMenuOpen = false
             overlayVisible && info.playing && error == null -> overlayUntil = 0L
             else -> { svc.stopVideoPlayback(); onFinish() }
@@ -323,6 +324,7 @@ private fun VideoView(
             .focusRequester(focus)
             .focusable()
             .onPreviewKeyEvent { event ->
+                if (dlnaMusic) return@onPreviewKeyEvent false
                 val native = event.nativeKeyEvent
                 if (event.type == KeyEventType.KeyUp) {
                     when (native.keyCode) {
@@ -402,6 +404,11 @@ private fun VideoView(
             )
         }
 
+        // Audio-only DLNA uses the same underlying Surface and its original lifecycle.
+        if (dlnaMusic) {
+            key(sequence) { DlnaMusic(svc, title, info, onFinish) }
+            return@Box
+        }
         if (cues.isNotEmpty() && error == null) {
             SubtitleOverlay(
                 cues = cues,
@@ -866,97 +873,6 @@ internal fun BoxScope.BackHint(visible: Boolean) {
     }
 }
 
-// ------------------------------------------------------------------------------------ music
-
-@Composable
-private fun MusicView(svc: AirPlayService, onFinish: () -> Unit) {
-    val track = svc.trackInfo.collectOr(TrackInfo())
-    val duration = svc.durationMs.collectOr(0L)
-    val playing = svc.playing.collectOr(true)
-    val position by produceState(0L, svc) { while (true) { value = svc.currentPositionMs(); delay(500) } }
-    var backArmedUntil by remember { mutableLongStateOf(0L) }
-    var now by remember { mutableLongStateOf(SystemClock.elapsedRealtime()) }
-    val focus = remember { FocusRequester() }
-    LaunchedEffect(Unit) { while (true) { now = SystemClock.elapsedRealtime(); delay(250) } }
-
-    BackHandler {
-        val t = SystemClock.elapsedRealtime()
-        if (t < backArmedUntil) { svc.disconnectClients(); onFinish() } else backArmedUntil = t + 2500
-    }
-
-    Box(
-        Modifier
-            .fillMaxSize()
-            .focusRequester(focus)
-            .focusable()
-            .onPreviewKeyEvent { event ->
-                if (event.type != KeyEventType.KeyDown || event.nativeKeyEvent.repeatCount > 0) return@onPreviewKeyEvent false
-                when (event.nativeKeyEvent.keyCode) {
-                    KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE -> { svc.togglePlayPause(); true }
-                    KeyEvent.KEYCODE_DPAD_RIGHT, KeyEvent.KEYCODE_MEDIA_NEXT -> { svc.dacpController?.nextItem(); true }
-                    KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_MEDIA_PREVIOUS -> { svc.dacpController?.prevItem(); true }
-                    else -> false
-                }
-            },
-    ) {
-        MusicContent(track, position, duration, playing, backHint = now < backArmedUntil)
-    }
-    LaunchedEffect(Unit) { runCatching { focus.requestFocus() } }
-}
-
-@Composable
-internal fun MusicContent(track: TrackInfo, position: Long, duration: Long, playing: Boolean, backHint: Boolean) {
-    Box(
-        Modifier.fillMaxSize().background(Brush.verticalGradient(listOf(Tv.BackgroundTop, Tv.Background))),
-        contentAlignment = Alignment.Center,
-    ) {
-        Row(Modifier.padding(horizontal = 80.dp), verticalAlignment = Alignment.CenterVertically) {
-            Box(
-                Modifier.size(260.dp).clip(RoundedCornerShape(24.dp)).background(Tv.SurfaceRaised),
-                contentAlignment = Alignment.Center,
-            ) {
-                val art = track.coverArt
-                if (art != null) {
-                    Image(art.asImageBitmap(), contentDescription = null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
-                } else {
-                    Icon(Icons.Rounded.MusicNote, contentDescription = null, tint = Tv.TextTertiary, modifier = Modifier.size(96.dp))
-                }
-            }
-            Spacer(Modifier.width(48.dp))
-            Column(Modifier.widthIn(max = 560.dp)) {
-                Text(stringResource(R.string.lc_player_music), style = Tv.Caption.copy(color = Tv.Accent))
-                Spacer(Modifier.height(10.dp))
-                Text(track.title.ifEmpty { " " }, style = Tv.Display.copy(fontSize = 36.sp), maxLines = 2, overflow = TextOverflow.Ellipsis)
-                Spacer(Modifier.height(8.dp))
-                Text(listOf(track.artist, track.album).filter { it.isNotEmpty() }.joinToString(" · "), style = Tv.Body, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                Spacer(Modifier.height(28.dp))
-                if (duration > 0) {
-                    ProgressLine(position.toFloat() / duration)
-                    Spacer(Modifier.height(10.dp))
-                    Row {
-                        Text(formatTime(position), style = Tv.Caption)
-                        Spacer(Modifier.weight(1f))
-                        Text(formatTime(duration), style = Tv.Caption)
-                    }
-                }
-                Spacer(Modifier.height(18.dp))
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(if (playing) Icons.Rounded.Pause else Icons.Rounded.PlayArrow, contentDescription = null, tint = Tv.TextSecondary, modifier = Modifier.size(22.dp))
-                    Spacer(Modifier.width(14.dp))
-                    KeyHints(
-                        listOf(
-                            stringResource(R.string.lc_key_ok) to stringResource(R.string.lc_key_pause),
-                            KEY_LEFT_RIGHT to stringResource(R.string.lc_key_tracks),
-                            stringResource(R.string.lc_key_back_twice) to stringResource(R.string.lc_key_disconnect),
-                        )
-                    )
-                }
-            }
-        }
-        BackHint(visible = backHint)
-    }
-}
-
 // ------------------------------------------------------------------------------------ pin / waiting
 
 @Composable
@@ -979,7 +895,7 @@ internal fun Waiting(text: String) {
     }
 }
 
-private fun formatTime(ms: Long): String {
+internal fun formatTime(ms: Long): String {
     val total = (ms / 1000).coerceAtLeast(0)
     val h = total / 3600
     val m = total / 60 % 60

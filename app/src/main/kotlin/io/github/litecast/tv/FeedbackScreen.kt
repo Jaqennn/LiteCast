@@ -20,10 +20,9 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -42,7 +41,6 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
@@ -82,6 +80,7 @@ internal fun FeedbackScreen(onBack: () -> Unit) {
     val info = remember { DeviceInfo.current(context) }
     val report by Diagnostics.reports.collectAsState()
     val liveTrace = remember(report) { Diagnostics.nativeTraceText() }
+    val dlnaEvents by Diagnostics.dlnaEvents.collectAsState()
     LaunchedEffect(report?.id) { report?.let(Diagnostics::acknowledge) }
 
     var activeServer by remember { mutableStateOf<LogShareServer?>(null) }
@@ -114,6 +113,7 @@ internal fun FeedbackScreen(onBack: () -> Unit) {
         info = info,
         report = report,
         liveTrace = liveTrace,
+        dlnaEvents = dlnaEvents,
         qrUrl = activeServer?.url,
         onOpenQr = { fullText ->
             closeQrShare()
@@ -159,6 +159,7 @@ internal fun FeedbackContent(
     info: DeviceInfo.Info,
     report: DiagnosticReport? = null,
     liveTrace: String = "",
+    dlnaEvents: List<String> = emptyList(),
     qrUrl: String? = null,
     onOpenQr: ((String) -> Unit)? = null,
     onDismissQr: () -> Unit = {},
@@ -167,9 +168,9 @@ internal fun FeedbackContent(
     val nextFocus = remember { FocusRequester() }
     val qrButtonFocus = remember { FocusRequester() }
     val backFocus = remember { FocusRequester() }
-    val trimmedTrace = remember(liveTrace) { liveTrace.trim() }
+    val liveStagesSection = remember(liveTrace, dlnaEvents) { Diagnostics.feedbackStages(liveTrace, dlnaEvents) }
     val hasReport = report != null
-    val hasTrace = trimmedTrace.isNotEmpty()
+    val hasTrace = liveStagesSection.isNotEmpty()
     val hasContent = hasReport || hasTrace
 
     val summary = stringResource(
@@ -186,9 +187,6 @@ internal fun FeedbackContent(
     val deviceCopyHeader = remember(info) {
         "${info.brand} / ${info.model}\n${info.android}\nLiteCast ${info.app}"
     }
-    val liveStagesSection = remember(trimmedTrace) {
-        if (trimmedTrace.isEmpty()) "" else "AirPlay 当前运行阶段 / Current process stages\n$trimmedTrace"
-    }
     val fullCopyText = remember(report, deviceCopyHeader, liveStagesSection) {
         when {
             report != null && liveStagesSection.isNotEmpty() -> "${report.text()}\n\n$liveStagesSection"
@@ -198,21 +196,23 @@ internal fun FeedbackContent(
         }
     }
 
-    var page by remember(report?.id, trimmedTrace) { mutableIntStateOf(0) }
+    var page by remember(report?.id) { mutableIntStateOf(0) }
     var hadQrDialog by remember { mutableStateOf(false) }
 
     BoxWithConstraints(
         Modifier
             .fillMaxSize()
-            .background(Brush.verticalGradient(listOf(Tv.BackgroundTop, Tv.Background)))
+            .graphite()
     ) {
-        val logWidthDp = (maxWidth.value - 136f).coerceAtLeast(320f)
+        val sheetWidth = maxWidth * .64f
+        val sheetHeight = maxHeight * .87f
+        val logWidthDp = (sheetWidth.value - 80f).coerceAtLeast(160f)
         val bannerReserve = if (!hasReport && hasTrace) 26f else 0f
-        val logHeightDp = (maxHeight.value - 316f - bannerReserve).coerceAtLeast(96f)
+        val logHeightDp = (sheetHeight.value - 280f - bannerReserve).coerceAtLeast(76f)
         val maxColumns = (logWidthDp / 8.6f).toInt().coerceAtLeast(36)
         val maxLines = (logHeightDp / 19f).toInt().coerceAtLeast(5)
 
-        val pages = remember(report, summary, trimmedTrace, liveStagesSection, maxLines, maxColumns) {
+        val pages = remember(report, summary, liveStagesSection, maxLines, maxColumns) {
             buildDiagnosticPages(
                 report = report,
                 summary = summary,
@@ -223,14 +223,13 @@ internal fun FeedbackContent(
         }
         val safePage = if (pages.isEmpty()) 0 else page.coerceIn(0, pages.lastIndex)
 
-        Column(Modifier.fillMaxSize().padding(horizontal = 48.dp, vertical = 26.dp)) {
+        Column(Modifier.align(Alignment.Center).width(sheetWidth).height(sheetHeight)
+            .background(Tv.Surface, RoundedCornerShape(12.dp)).padding(horizontal = 24.dp, vertical = 16.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(stringResource(R.string.lc_feedback_title), style = Tv.Title, modifier = Modifier.weight(1f))
                 if (pages.isNotEmpty()) {
                     Box(
                         Modifier
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(if (hasReport) Tv.AccentSoft else Tv.SurfaceRaised)
                             .padding(horizontal = 14.dp, vertical = 6.dp)
                     ) {
                         Text(
@@ -239,11 +238,17 @@ internal fun FeedbackContent(
                         )
                     }
                 }
+                PillButton(
+                    text = stringResource(R.string.lc_feedback_back),
+                    icon = TvSymbols.Back,
+                    modifier = Modifier.focusRequester(backFocus),
+                    onClick = onBack,
+                )
             }
 
             Spacer(Modifier.height(6.dp))
             Text(
-                "${stringResource(R.string.lc_feedback_body)} ${stringResource(R.string.lc_feedback_channels)}",
+                stringResource(R.string.lc_feedback_body),
                 style = Tv.Caption.copy(color = Tv.TextSecondary, lineHeight = 19.sp),
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
@@ -253,10 +258,7 @@ internal fun FeedbackContent(
             Row(
                 Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(16.dp))
-                    .background(Tv.Surface)
-                    .border(1.dp, Tv.Stroke, RoundedCornerShape(16.dp))
-                    .padding(horizontal = 20.dp, vertical = 12.dp),
+                    .padding(vertical = 12.dp),
                 horizontalArrangement = Arrangement.spacedBy(20.dp),
             ) {
                 DeviceField(stringResource(R.string.lc_feedback_brand), info.brand, Modifier.weight(1f))
@@ -265,20 +267,18 @@ internal fun FeedbackContent(
                 DeviceField(stringResource(R.string.lc_feedback_version), info.app, Modifier.weight(0.7f))
             }
 
+            Box(Modifier.fillMaxWidth().height(1.dp).background(Tv.Stroke))
             Spacer(Modifier.height(12.dp))
             Box(
                 Modifier
                     .weight(1f)
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(16.dp))
-                    .background(Color(0xFF14181F))
-                    .border(1.dp, Tv.Stroke, RoundedCornerShape(16.dp))
                     .padding(horizontal = 20.dp, vertical = 14.dp),
             ) {
                 if (!hasContent) {
                     Column(
-                        Modifier.align(Alignment.Center),
-                        horizontalAlignment = Alignment.CenterHorizontally,
+                        Modifier.align(Alignment.CenterStart),
+                        horizontalAlignment = Alignment.Start,
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         Text(stringResource(R.string.lc_diag_no_records), style = Tv.Title.copy(color = Tv.TextSecondary))
@@ -307,6 +307,8 @@ internal fun FeedbackContent(
             }
 
             Spacer(Modifier.height(14.dp))
+            Text(stringResource(R.string.lc_feedback_channels), style = Tv.Caption, maxLines = 2)
+            Spacer(Modifier.height(6.dp))
             Row(
                 Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -328,14 +330,6 @@ internal fun FeedbackContent(
                     text = stringResource(R.string.lc_diag_qr),
                     modifier = Modifier.focusRequester(qrButtonFocus),
                     onClick = { onOpenQr?.invoke(fullCopyText) },
-                )
-                Spacer(Modifier.weight(1f))
-                PillButton(
-                    text = stringResource(R.string.lc_feedback_back),
-                    icon = Icons.AutoMirrored.Rounded.ArrowBack,
-                    modifier = Modifier.focusRequester(backFocus),
-                    emphasized = pages.size <= 1,
-                    onClick = onBack,
                 )
             }
         }
@@ -379,9 +373,9 @@ private fun LogQrDialog(url: String, onDismiss: () -> Unit) {
         Column(
             modifier = Modifier
                 .widthIn(min = 340.dp, max = 460.dp)
-                .clip(RoundedCornerShape(24.dp))
+                .clip(RoundedCornerShape(12.dp))
                 .background(Tv.Surface)
-                .border(1.dp, Tv.Stroke, RoundedCornerShape(24.dp))
+                .border(1.dp, Tv.Stroke, RoundedCornerShape(12.dp))
                 .onPreviewKeyEvent { ev ->
                     if (ev.type == KeyEventType.KeyDown && (ev.key == Key.Back || ev.key == Key.Escape)) {
                         onDismiss()

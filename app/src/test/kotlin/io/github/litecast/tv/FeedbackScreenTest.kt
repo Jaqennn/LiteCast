@@ -100,6 +100,7 @@ class FeedbackScreenTest {
                     info = sampleInfo,
                     report = report,
                     liveTrace = "mirror.gate.open",
+                    dlnaEvents = listOf("DLNA cover failed HTTP=403 URL=https://music.example/cover.jpg"),
                     onOpenQr = { shared = it },
                     onBack = {},
                 )
@@ -119,6 +120,7 @@ class FeedbackScreenTest {
         assertTrue(shared.orEmpty().contains("LC-AIRPLAY-LAST-RUN"))
         assertTrue(shared.orEmpty().contains("stage.30"))
         assertTrue(shared.orEmpty().contains("mirror.gate.open"))
+        assertTrue(shared.orEmpty().contains("DLNA cover failed HTTP=403 URL=https://music.example/cover.jpg"))
     }
 
     @Test
@@ -161,7 +163,7 @@ class FeedbackScreenTest {
             }
         }
 
-        compose.onNodeWithText("暂无故障记录 · 当前 AirPlay 运行阶段").assertIsDisplayed()
+        compose.onNodeWithText("暂无故障记录 · 当前投屏日志").assertIsDisplayed()
         compose.onNodeWithText("mirror.gate.open", substring = true).assertIsDisplayed()
     }
 }

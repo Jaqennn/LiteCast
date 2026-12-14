@@ -40,9 +40,9 @@
         android:name=".AirPlayApp"
         android:allowBackup="false"
         android:usesCleartextTraffic="true"
-        android:icon="@mipmap/lc_ic_launcher"
-        android:roundIcon="@mipmap/lc_ic_launcher"
-        android:banner="@drawable/lc_banner"
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher_round"
+        android:banner="@drawable/banner"
         android:label="@string/lc_app_name"
         android:supportsRtl="true"
         android:theme="@style/Theme.AirPlayServer">

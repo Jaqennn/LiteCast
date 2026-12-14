@@ -13,12 +13,12 @@
     <string name="lc_status_dlna_starting">DLNA 启动中…</string>
     <string name="lc_status_dlna_off">DLNA 未开启</string>
     <string name="lc_status_dlna_error">DLNA 没有网络</string>
-    <string name="lc_status_ip">IP %1$s</string>
+    <string name="lc_status_ip">本机 IP</string>
 
     <string name="lc_card_apple_title">iPhone · iPad · Mac</string>
-    <string name="lc_card_apple_body">控制中心 → 屏幕镜像 → 选择上面的名字。相册和 Safari 里的视频也可以点 AirPlay 按钮。</string>
+    <string name="lc_card_apple_body">控制中心 → 屏幕镜像 → 选择「%1$s」。\n相册和 Safari 里的视频也可以点 AirPlay 按钮。</string>
     <string name="lc_card_apps_title">手机上的视频 App</string>
-    <string name="lc_card_apps_body">播放视频时点 TV / 投屏 图标 → 选择上面的名字。安卓和 iPhone 都可以。</string>
+    <string name="lc_card_apps_body">播放视频时点 TV / 投屏 图标 → 选择「%1$s」。\n安卓和 iPhone 都可以。</string>
 
     <string name="lc_receiver_paused">接收已暂停</string>
     <string name="lc_receiver_paused_body">重新开始之前，手机找不到这台电视。</string>
@@ -53,23 +53,20 @@
     <string name="lc_setting_advanced">高级设置</string>
     <string name="lc_setting_advanced_desc">解码器、分辨率、音频延迟、日志</string>
     <string name="lc_setting_about">关于</string>
-    <string name="lc_about_body">版本 %1$s · GPL-3.0\n\nAirPlay 部分：jqssun/android-airplay-server 与 UxPlay。\nDLNA 部分：移植自 小狗便利店投屏（puppy-store-cast）。\n电视端体验参考了 sony-airplay-tv 与 SonyCast-AndroidTV。\n\n没有账号、没有广告、没有时长限制，所有数据只在你家的局域网里。</string>
+    <string name="lc_about_body">版本 %1$s · GPL-3.0\n\nAirPlay 部分：jqssun/android-airplay-server 与 UxPlay。\nDLNA 部分：移植自 小狗便利店投屏（puppy-store-cast）。\n电视端体验参考了 sony-airplay-tv 与 SonyCast-AndroidTV。\n\n没有账号、没有广告、没有时长限制，投屏通过局域网传输。开启在线匹配歌词时，仅发送曲目信息。</string>
 
     <string name="lc_player_preparing">正在准备视频…</string>
     <string name="lc_player_live">直播</string>
     <string name="lc_player_mirroring">屏幕镜像中</string>
     <string name="lc_player_back_again">再按一次返回键断开投屏</string>
-    <string name="lc_player_music">正在通过 AirPlay 播放</string>
+    <string name="lc_player_music">AirPlay 音频 · %1$s</string>
     <string name="lc_player_pin">在你的设备上输入这个配对码</string>
 
     <string name="lc_key_ok">OK</string>
     <string name="lc_key_back">返回</string>
-    <string name="lc_key_back_twice">返回 ×2</string>
     <string name="lc_key_seek">快退 / 快进（按住加速）</string>
     <string name="lc_key_pause">播放 / 暂停</string>
     <string name="lc_key_exit">退出</string>
-    <string name="lc_key_tracks">上一首 / 下一首</string>
-    <string name="lc_key_disconnect">断开</string>
     <string name="lc_key_tracks_menu">↓ / 菜单</string>
     <string name="lc_key_audio_subtitles">音轨 / 字幕</string>
     <string name="lc_track_menu_title">音轨与字幕</string>
@@ -96,7 +93,7 @@
     <string name="lc_feedback_body">遇到闪退或投屏失败，可点下方「扫码获取日志」复制到手机，也可直接用手机逐页拍照反馈。</string>
     <string name="lc_feedback_channels">发送至 github.com/Jaqennn/LiteCast/issues 或私信轻投作者。</string>
     <string name="lc_diag_no_records">暂无故障记录</string>
-    <string name="lc_diag_no_records_with_stages">暂无故障记录 · 当前 AirPlay 运行阶段</string>
+    <string name="lc_diag_no_records_with_stages">暂无故障记录 · 当前投屏日志</string>
     <string name="lc_feedback_brand">品牌</string>
     <string name="lc_feedback_model">型号</string>
     <string name="lc_feedback_android">安卓版本</string>
@@ -105,4 +102,16 @@
     <string name="lc_setting_feedback_desc">查看故障记录和设备信息，扫码或拍照反馈</string>
     <string name="lc_error_feedback_hint">投不了？回到轻投主页，点右上角「反馈」告诉我们</string>
     <string name="lc_rename_reset">恢复为轻投</string>
+    <string name="lc_network">网络</string>
+    <string name="lc_network_wifi">Wi-Fi 已连接</string>
+    <string name="lc_network_wired">有线网络</string>
+    <string name="lc_network_lan">局域网已连接</string>
+    <string name="lc_network_unavailable">网络未连接</string>
+    <string name="lc_setting_online_lyrics">在线匹配歌词</string>
+    <string name="lc_setting_online_lyrics_desc">听歌时按歌名查询公开歌词，仅发送曲目信息</string>
+    <string name="lc_music_dlna">DLNA 音频</string>
+    <string name="lc_music_playing">播放中</string>
+    <string name="lc_music_paused">已暂停</string>
+    <string name="lc_music_progress">播放进度</string>
+    <string name="lc_music_art">专辑封面</string>
 </resources>

@@ -24,7 +24,7 @@ import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import io.github.jqssun.airplay.service.AirPlayService
 import io.github.jqssun.airplay.ui.MainScreen
-import io.github.jqssun.airplay.ui.theme.AirPlayTheme
+import io.github.litecast.tv.LiteCastTheme
 import io.github.jqssun.airplay.viewmodel.LocalNetworkAccess
 import io.github.jqssun.airplay.viewmodel.MainViewModel
 import dagger.hilt.android.AndroidEntryPoint
@@ -109,7 +109,7 @@ class MainActivity : ComponentActivity() {
         }
 
         setContent {
-            AirPlayTheme {
+            LiteCastTheme {
                 MainScreen(
                     viewModel = viewModel,
                     isInPip = isInPip.value,

@@ -56,6 +56,8 @@ class AvTransport(
         private set
     var metadata = ""
         private set
+    internal var trackMetadata = DlnaTrackMetadata()
+        private set
     var title = ""
         private set
     private var mime = ""
@@ -198,6 +200,9 @@ class AvTransport(
     // ---------------------------------------------------------------- internals (lock held)
 
     private fun setUri(uri: String, meta: String) {
+        log("DLNA SetAVTransportURI CurrentURIMetaData=" + meta.take(1000).ifEmpty { "empty" })
+        val tags = DlnaTrackMetadata.read(meta, log)
+        log("DLNA title=" + tags.title + " artist=" + tags.artist + " albumArtURI=" + tags.albumArtUri.ifEmpty { "empty" })
         if (uri.isEmpty()) {
             autoPlayArmed = false
             scheduler.cancel(autoPlay)
@@ -205,16 +210,18 @@ class AvTransport(
             active = false
             desiredPlay = false
             currentUri = ""; metadata = ""; title = ""; mime = ""
+            trackMetadata = DlnaTrackMetadata()
             return
         }
-        val parsed = runCatching { URI(uri) }.getOrNull()
+        val parsed = runCatching { URI(uri) }.onFailure { log("DLNA media URI parse failed: $it") }.getOrNull()
         val scheme = parsed?.scheme?.lowercase(Locale.ROOT)
         if (parsed == null || scheme !in setOf("http", "https") || parsed.host.isNullOrEmpty() || parsed.userInfo != null ||
             MediaProbe.isLoopbackOrUnspecifiedHost(parsed.host)
         ) {
             throw Dlna.Fault(714, "Only HTTP(S) media supported")
         }
-        val newTitle = Xml.first(meta, "title").trim()
+        trackMetadata = tags
+        val newTitle = tags.title
         if (uri == currentUri && active && transportStatus == "OK") {
             // Some senders re-send the URI they are already playing; reloading would restart it.
             metadata = meta

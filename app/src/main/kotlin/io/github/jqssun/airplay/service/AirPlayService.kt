@@ -68,6 +68,7 @@ import io.github.litecast.dlna.AvTransport
 import io.github.litecast.dlna.DlnaRenderer
 import io.github.litecast.dlna.MediaProbe
 import androidx.media3.common.PlaybackException
+import androidx.media3.common.MediaMetadata
 import androidx.media3.datasource.HttpDataSource
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
@@ -150,6 +151,7 @@ open class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener
         if (_videoPlaybackActive.value && !_videoEverReady && _videoError.value == null) {
             _videoErrorFatal.value = false
             _videoError.value = getString(R.string.lc_error_slow_start)
+            if (_isDlnaActive()) Diagnostics.appendDlna("DLNA slow start after ${SLOW_START_MS / 1000}s")
             log("Video still not ready after ${SLOW_START_MS / 1000}s")
         }
     }
@@ -191,6 +193,12 @@ open class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener
     // container/manifest metadata
     private val _videoTitle = MutableStateFlow("")
     val videoTitle = _videoTitle.asStateFlow()
+
+    private val _dlnaMediaMetadata = MutableStateFlow<MediaMetadata?>(null)
+    val dlnaMediaMetadata = _dlnaMediaMetadata.asStateFlow()
+    internal val dlnaDescriptions get() = dlnaRenderer?.description
+    internal val dlnaLoadId get() = _dlnaLoadId
+    internal val dlnaLoadTitle get() = _dlnaTitle
 
     private val _videoTracks = MutableStateFlow(VideoTracksState())
     val videoTracks = _videoTracks.asStateFlow()
@@ -308,6 +316,11 @@ open class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener
     private fun log(msg: String) {
         Log.i(TAG, msg)
         logCallback?.invoke(msg)
+    }
+
+    private fun logDlna(msg: String) {
+        Diagnostics.appendDlna(msg)
+        log(msg)
     }
 
     private fun _trace(stage: String) {
@@ -588,6 +601,7 @@ open class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener
             _videoPlaybackSize.value = width to height
         }
         airPlayVideoPlayer.onTitle = { _videoTitle.value = it ?: "" }
+        airPlayVideoPlayer.onMetadata = { if (_isDlnaActive()) _dlnaMediaMetadata.value = it }
         airPlayVideoPlayer.onTracksChanged = { _videoTracks.value = it }
         airPlayVideoPlayer.onCues = { _videoCues.value = it }
         airPlayVideoPlayer.onEnded = { _endVideoPlayback("AirPlay Video stopped (player)") }
@@ -754,10 +768,12 @@ open class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener
         } catch (error: Exception) {
             _stopDlna()
             _dlnaStatus.value = DlnaRenderer.Status.ERROR
+            logDlna("DLNA startup failed: $error")
             Diagnostics.record("LC-DLNA-START", "DLNA startup", error)
         } catch (error: LinkageError) {
             _stopDlna()
             _dlnaStatus.value = DlnaRenderer.Status.ERROR
+            logDlna("DLNA startup failed: $error")
             Diagnostics.record("LC-DLNA-START", "DLNA startup", error)
         }
     }
@@ -1618,7 +1634,7 @@ open class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener
             friendlyName = { prefs[Prefs.SERVER_NAME].ifBlank { name } },
             version = LiteCast.versionName(this),
             host = _dlnaHost,
-            log = ::log,
+            log = ::logDlna,
         )
         renderer.onStatusChanged = { if (dlnaRenderer === renderer) _dlnaStatus.value = it }
         dlnaRenderer = renderer
@@ -1676,6 +1692,7 @@ open class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener
         _dlnaLoadId = loadId
         _dlnaUri = uri
         _dlnaTitle = title
+        _dlnaMediaMetadata.value = null
         _dlnaMime = mime
         _dlnaRetries = 0
         _dlnaProbed = false
@@ -1698,7 +1715,7 @@ open class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener
         airPlayVideoPlayer.play(uri, 0f, _dlnaOptions(autoPlay))
         launchVisualSession()
         mediaSession?.isActive = true
-        log("DLNA play from ${android.net.Uri.parse(uri).host}")
+        logDlna("DLNA play from ${android.net.Uri.parse(uri).host}")
     }
 
     private fun _onDlnaSnapshot(snapshot: io.github.jqssun.airplay.renderer.PlaybackSnapshot) {
@@ -1729,6 +1746,7 @@ open class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener
     private var _dlnaFailing = false
 
     private fun _releaseDlnaSession() {
+        _dlnaMediaMetadata.value = null
         _mainHandler.removeCallbacks(_dlnaRetry)
         _mainHandler.removeCallbacks(_dlnaFailEnd)
         _dlnaFailing = false
@@ -1765,7 +1783,8 @@ open class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener
             error.errorCode in 4000..4999 -> _failDlna(getString(R.string.lc_error_decode))
             else -> _failDlna(getString(R.string.lc_error_unplayable))
         }
-        log("DLNA error ${error.errorCodeName}" + if (status > 0) " (HTTP $status)" else "")
+        logDlna("DLNA error ${error.errorCodeName} HTTP=${status.takeIf { it > 0 } ?: "n/a"}: $error" +
+            (error.cause?.let { " caused by $it" } ?: ""))
         return true
     }
 
@@ -1775,6 +1794,7 @@ open class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener
             return
         }
         val delay = DLNA_RETRY_DELAYS_S[_dlnaRetries++]
+        logDlna("DLNA retry $_dlnaRetries scheduled in ${delay}s")
         _videoErrorFatal.value = false
         _videoError.value = getString(R.string.lc_error_retrying, delay)
         _mainHandler.removeCallbacks(_dlnaRetry)
@@ -1786,7 +1806,7 @@ open class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener
         val info = _videoPlaybackInfo.value
         val resumeAt = if (info.durationMs > 0) info.positionMs / 1000f else 0f
         airPlayVideoPlayer.play(_dlnaUri, resumeAt, _dlnaOptions(playWhenReady = true))
-        log("DLNA retry $_dlnaRetries")
+        logDlna("DLNA retry $_dlnaRetries")
     }
 
     private fun _probeDlna() {
@@ -1796,7 +1816,9 @@ open class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener
         val uri = _dlnaUri
         _dlnaProbe.execute {
             LanProxyBypass.install()
-            val result = runCatching { MediaProbe.fetch(uri) }.getOrNull()
+            val result = runCatching { MediaProbe.fetch(uri) }
+                .onFailure { logDlna("DLNA format probe failed: $it") }.getOrNull()
+            if (result != null && result.status() !in 200..299) logDlna("DLNA format probe HTTP=${result.status()}")
             _mainHandler.post {
                 if (!_isDlnaActive() || uri != _dlnaUri) return@post
                 val format = result?.format()
@@ -1808,7 +1830,7 @@ open class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener
                     format.mime().isNotEmpty() && !format.mime().equals(_dlnaMime, ignoreCase = true) -> {
                         _dlnaMime = format.mime()
                         _videoError.value = null
-                        log("DLNA format corrected to ${format.kind()}")
+                        logDlna("DLNA format corrected to ${format.kind()}")
                         airPlayVideoPlayer.play(_dlnaUri, 0f, _dlnaOptions(playWhenReady = true))
                     }
                     else -> _failDlna(getString(R.string.lc_error_unplayable))
@@ -1818,6 +1840,7 @@ open class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener
     }
 
     private fun _failDlna(message: String) {
+        logDlna("DLNA AVTransport ERROR_OCCURRED: $message")
         _mainHandler.removeCallbacks(_dlnaRetry)
         _dlnaFailing = true
         _videoErrorFatal.value = true

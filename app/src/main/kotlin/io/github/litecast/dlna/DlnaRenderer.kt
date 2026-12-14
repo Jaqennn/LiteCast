@@ -23,6 +23,8 @@ import android.net.wifi.WifiManager
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import java.net.Inet4Address
 import java.net.InetAddress
 import java.util.Locale
@@ -60,6 +62,10 @@ class DlnaRenderer(
         private set
     var onStatusChanged: ((Status) -> Unit)? = null
 
+    internal data class Description(val loadId: Long, val mediaUri: String, val tags: DlnaTrackMetadata)
+    private val _description = MutableStateFlow<Description?>(null)
+    internal val description = _description.asStateFlow()
+
     val transport = AvTransport(
         host = host,
         scheduler = object : AvTransport.Scheduler {
@@ -68,8 +74,15 @@ class DlnaRenderer(
         },
         clock = SystemClock::elapsedRealtime,
         log = log,
-        onChanged = { http?.publish(Dlna.AV) },
+        onChanged = ::publishTransportChange,
     )
+
+    private fun publishTransportChange() {
+        http?.publish(Dlna.AV)
+        // This existing notification runs under the transport lock, including same-URI metadata updates.
+        _description.value = if (transport.active)
+            Description(transport.currentLoadId(), transport.currentUri, transport.trackMetadata) else null
+    }
 
     // ---------------------------------------------------------------- lifecycle
 
@@ -82,7 +95,7 @@ class DlnaRenderer(
         runCatching {
             val wifi = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
             multicastLock = wifi?.createMulticastLock("LiteCast.dlna")?.apply { setReferenceCounted(false); acquire() }
-        }.onFailure { log("DLNA: multicast lock unavailable") }
+        }.onFailure { log("DLNA multicast lock failed: $it") }
         val cb = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) { main.postDelayed(refreshTask, 500) }
             override fun onLost(network: Network) { main.post(refreshTask) }
@@ -93,7 +106,7 @@ class DlnaRenderer(
             connectivity.registerNetworkCallback(
                 NetworkRequest.Builder().addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN).build(), cb
             )
-        }
+        }.onFailure { log("DLNA network callback registration failed: $it") }
         main.post(refreshTask)
     }
 
@@ -107,10 +120,11 @@ class DlnaRenderer(
         }
         main.removeCallbacks(refreshTask)
         transport.onInactive()
-        callback?.let { runCatching { connectivity.unregisterNetworkCallback(it) } }
+        callback?.let { runCatching { connectivity.unregisterNetworkCallback(it) }
+            .onFailure { error -> log("DLNA network callback removal failed: $error") } }
         callback = null
-        try { network.execute { closeServers() } } catch (_: RejectedExecutionException) {}
-        runCatching { multicastLock?.takeIf { it.isHeld }?.release() }
+        try { network.execute { closeServers() } } catch (e: RejectedExecutionException) { log("DLNA close failed: $e") }
+        runCatching { multicastLock?.takeIf { it.isHeld }?.release() }.onFailure { log("DLNA multicast release failed: $it") }
         multicastLock = null
     }
 
@@ -122,6 +136,7 @@ class DlnaRenderer(
     private fun setStatusLocked(value: Status) {
         if (status == value) return
         status = value
+        log("DLNA service status=$value")
         main.post { onStatusChanged?.invoke(value) }
     }
 
@@ -157,6 +172,7 @@ class DlnaRenderer(
                     newHttp = try {
                         HttpServer(candidate, PREFERRED_PORT, uuid, friendlyName, version, this, log)
                     } catch (busy: java.io.IOException) {
+                        log("DLNA port $PREFERRED_PORT unavailable: $busy")
                         HttpServer(candidate, 0, uuid, friendlyName, version, this, log)
                     }
                     newSsdp = SsdpServer(candidate, uuid, newHttp.base() + "/description.xml", log)
@@ -184,10 +200,10 @@ class DlnaRenderer(
                             setStatusLocked(Status.ERROR)
                         }
                     }
-                    log("DLNA start failed: ${e.javaClass.simpleName}")
+                    log("DLNA start failed: $e")
                 }
             }
-        } catch (_: RejectedExecutionException) {}
+        } catch (e: RejectedExecutionException) { log("DLNA network refresh failed: $e") }
     }
 
     private fun closeServers() {
@@ -287,7 +303,7 @@ class DlnaRenderer(
     private fun isMuted() = runCatching {
         if (Build.VERSION.SDK_INT >= 23) audio.isStreamMute(AudioManager.STREAM_MUSIC)
         else audio.getStreamVolume(AudioManager.STREAM_MUSIC) == 0
-    }.getOrDefault(false)
+    }.onFailure { log("DLNA GetMute failed: $it") }.getOrDefault(false)
 
     companion object {
         const val PREFERRED_PORT = 49595

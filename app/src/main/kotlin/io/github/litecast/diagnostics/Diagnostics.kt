@@ -7,6 +7,7 @@ import android.util.AtomicFile
 import io.github.litecast.DeviceInfo
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import org.json.JSONObject
 import java.io.File
 import java.util.UUID
@@ -16,6 +17,20 @@ object Diagnostics {
     private lateinit var app: Context
     private val current = MutableStateFlow<DiagnosticReport?>(null)
     val reports = current.asStateFlow()
+    private val dlna = MutableStateFlow<List<String>>(emptyList())
+    internal val dlnaEvents = dlna.asStateFlow()
+
+    /** Current-process details for the user-initiated feedback export, including sender artwork URLs. */
+    internal fun appendDlna(message: String) {
+        val time = android.text.format.DateFormat.format("HH:mm:ss", System.currentTimeMillis())
+        val line = "$time ${message.take(8192)}"
+        dlna.update { events -> events.takeLast(95) + line }
+    }
+
+    internal fun feedbackStages(airPlay: String, dlnaEvents: List<String>): String = buildList {
+        if (airPlay.isNotBlank()) add("AirPlay 当前运行阶段 / Current process stages\n" + airPlay.trim())
+        if (dlnaEvents.isNotEmpty()) add("DLNA 运行日志 / DLNA events\n" + dlnaEvents.joinToString("\n"))
+    }.joinToString("\n\n")
     @Volatile private var stage = "application"
     private var installed = false
     private val lock = Any()

@@ -7,6 +7,7 @@ package io.github.litecast.tv
 
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -43,8 +44,12 @@ import androidx.compose.ui.draw.scale
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalWindowInfo
+import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.flow.StateFlow
 
 /**
@@ -64,74 +69,73 @@ fun PillButton(
     modifier: Modifier = Modifier,
     emphasized: Boolean = false,
     enabled: Boolean = true,
+    labelSize: TextUnit = Tv.Label.fontSize,
     onClick: () -> Unit,
 ) {
     var focused by remember { mutableStateOf(false) }
     val bg by animateColorAsState(
         when {
-            !enabled -> Tv.Surface
-            focused -> Tv.Accent
-            emphasized -> Tv.AccentSoft
-            else -> Tv.SurfaceRaised
-        }, label = "pillBg"
+            focused -> Tv.SurfaceRaised
+            enabled && emphasized -> Tv.Surface
+            else -> Color.Transparent
+        }, animationSpec = tween(120), label = "pillBg"
     )
     val fg = when {
         !enabled -> Tv.TextTertiary
-        focused -> Color(0xFF04140E)
-        emphasized -> Tv.Accent
-        else -> Tv.TextPrimary
+        focused || emphasized -> Tv.TextPrimary
+        else -> Tv.LabelColor
     }
-    val scale by animateFloatAsState(if (enabled && focused) 1.05f else 1f, label = "pillScale")
+    val scale by animateFloatAsState(if (enabled && focused) 1.045f else 1f, tween(120), label = "pillScale")
+    val unit = with(LocalDensity.current) { labelSize.toDp() }
+    val shape = RoundedCornerShape(50)
     Row(
         modifier = modifier
             .scale(scale)
-            .clip(RoundedCornerShape(50))
+            .clip(shape)
             .background(bg)
+            .then(if (focused) Modifier.border(1.5.dp, Tv.Focus, shape) else Modifier)
             .tvClickable(onClick = onClick, enabled = enabled) { focused = it }
-            .padding(horizontal = 22.dp, vertical = 11.dp),
+            .heightIn(min = maxOf(32.dp, unit * 2.68f))
+            .padding(horizontal = unit * .76f, vertical = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         if (icon != null) {
-            Icon(icon, contentDescription = null, tint = fg, modifier = Modifier.size(20.dp))
-            Spacer(Modifier.width(8.dp))
+            Icon(icon, contentDescription = null, tint = fg, modifier = Modifier.size(unit))
+            Spacer(Modifier.width(unit * .44f))
         }
-        Text(text, style = Tv.Label.copy(color = fg))
+        Text(text, style = Tv.Label.copy(color = fg, fontSize = labelSize))
     }
 }
 
 @Composable
-fun StatusDot(color: Color, modifier: Modifier = Modifier) {
-    Box(modifier.size(10.dp).clip(CircleShape).background(color))
+fun StatusDot(color: Color, diameter: Dp = 10.dp) {
+    Box(Modifier.size(diameter).clip(CircleShape).background(color))
 }
 
 @Composable
-fun StatusChip(label: String, color: Color) {
+fun StatusChip(label: String, color: Color, screenWidth: Dp) {
     Row(verticalAlignment = Alignment.CenterVertically) {
-        StatusDot(color)
-        Spacer(Modifier.width(8.dp))
-        Text(label, style = Tv.Body.copy(color = Tv.TextSecondary))
+        StatusDot(color, screenWidth * .00498f)
+        Spacer(Modifier.width(screenWidth * .0058f))
+        Text(label, style = Tv.Body.copy(fontSize = (screenWidth.value * .015f).sp))
     }
 }
 
 @Composable
-fun InfoCard(icon: ImageVector, title: String, body: String, modifier: Modifier = Modifier) {
-    Column(
-        modifier = modifier
-            .clip(RoundedCornerShape(20.dp))
-            .background(Tv.Surface)
-            .border(1.dp, Tv.Stroke, RoundedCornerShape(20.dp))
-            .padding(horizontal = 24.dp, vertical = 20.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp),
-    ) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Box(
-                Modifier.size(36.dp).clip(RoundedCornerShape(11.dp)).background(Tv.AccentSoft),
-                contentAlignment = Alignment.Center,
-            ) { Icon(icon, contentDescription = null, tint = Tv.Accent, modifier = Modifier.size(20.dp)) }
-            Spacer(Modifier.width(14.dp))
-            Text(title, style = Tv.Label.copy(fontSize = Tv.Body.fontSize), maxLines = 1, overflow = TextOverflow.Ellipsis)
+fun ConnectionGuide(icon: ImageVector, title: String, body: String, screenWidth: Dp) {
+    val shape = RoundedCornerShape(5.dp)
+    Row(Modifier.fillMaxWidth()
+        .background(Color.White.copy(alpha = .04f), shape)
+        .border(Dp.Hairline, Color.White.copy(alpha = .105f), shape)
+        .padding(horizontal = screenWidth * .018f, vertical = screenWidth * .013f)) {
+        Icon(icon, null, Modifier.padding(top = screenWidth * .0037f).size(screenWidth * .0165f), tint = Color(0xFF81AA9E))
+        Spacer(Modifier.width(screenWidth * .01f))
+        Column {
+            Text(title, style = Tv.Title.copy(fontSize = (screenWidth.value * .0198f).sp))
+            Spacer(Modifier.height(screenWidth * .0082f))
+            Text(body, style = Tv.Body.copy(fontSize = (screenWidth.value * .0162f).sp,
+                lineHeight = (screenWidth.value * .0256f).sp))
         }
-        Text(body, style = Tv.Body.copy(fontSize = Tv.Body.fontSize * 0.92f, lineHeight = Tv.Body.lineHeight * 0.95f))
     }
 }
 
@@ -187,28 +191,30 @@ fun SettingRow(
     modifier: Modifier = Modifier,
     onClick: () -> Unit,
 ) {
+    val width = with(LocalDensity.current) { LocalWindowInfo.current.containerSize.width.toDp().value }
+    val shape = RoundedCornerShape((width * .0035f).dp)
     var focused by remember { mutableStateOf(false) }
     val bg by animateColorAsState(if (focused) Tv.SurfaceRaised else Color.Transparent, label = "rowBg")
     Row(
         modifier = modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(16.dp))
+            .clip(shape)
             .background(bg)
-            .border(1.dp, if (focused) Tv.Accent else Color.Transparent, RoundedCornerShape(16.dp))
+            .then(if (focused) Modifier.border(1.5.dp, Tv.Focus, shape) else Modifier)
             .tvClickable(onClick) { focused = it }
-            .padding(horizontal = 22.dp, vertical = 16.dp),
+            .padding(horizontal = (width * .0075f).dp, vertical = (width * .0065f).dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Column(Modifier.weight(1f)) {
-            Text(title, style = Tv.Label.copy(fontSize = Tv.Body.fontSize))
+            Text(title, style = Tv.Label.copy(fontSize = (width * .0148f).sp))
             if (!description.isNullOrEmpty()) {
                 Spacer(Modifier.height(4.dp))
-                Text(description, style = Tv.Caption)
+                Text(description, style = Tv.Caption.copy(fontSize = (width * .0125f).sp, lineHeight = (width * .0181f).sp))
             }
         }
         if (value != null) {
             Spacer(Modifier.width(16.dp))
-            Text(value, style = Tv.Label.copy(color = if (valueOn) Tv.Accent else Tv.TextTertiary))
+            Text(value, style = Tv.Label.copy(fontSize = (width * .013f).sp, color = if (valueOn) Tv.LabelColor else Tv.TextTertiary))
         }
     }
 }
