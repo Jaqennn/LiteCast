@@ -200,7 +200,7 @@ class AvTransport(
     // ---------------------------------------------------------------- internals (lock held)
 
     private fun setUri(uri: String, meta: String) {
-        log("DLNA SetAVTransportURI CurrentURIMetaData=" + meta.take(1000).ifEmpty { "empty" })
+        log("DLNA SetAVTransportURI CurrentURIMetaData=" + meta.take(2000).ifEmpty { "empty" })
         val tags = DlnaTrackMetadata.read(meta, log)
         log("DLNA title=" + tags.title + " artist=" + tags.artist + " albumArtURI=" + tags.albumArtUri.ifEmpty { "empty" })
         if (uri.isEmpty()) {

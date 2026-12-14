@@ -98,6 +98,10 @@ public final class Xml {
     }
 
     public static Document parse(String value) throws Exception {
+        return parse(value, true);
+    }
+
+    static Document parse(String value, boolean namespaceAware) throws Exception {
         String text = value == null ? "" : value;
         if (text.startsWith("\uFEFF")) text = text.substring(1);
         text = text.trim();
@@ -105,7 +109,7 @@ public final class Xml {
         if (text.contains("<!DOCTYPE") || text.contains("<!ENTITY")) throw new IllegalArgumentException("DTD disabled");
         checkNestingDepth(text);
         DocumentBuilderFactory f = DocumentBuilderFactory.newInstance();
-        f.setNamespaceAware(true);
+        f.setNamespaceAware(namespaceAware);
         try { f.setFeature("http://xml.org/sax/features/external-general-entities", false); } catch (Exception ignored) { }
         try { f.setFeature("http://xml.org/sax/features/external-parameter-entities", false); } catch (Exception ignored) { }
         try { f.setFeature(XMLConstants.FEATURE_SECURE_PROCESSING, true); } catch (Exception ignored) { /* Android parser may not expose it. */ }

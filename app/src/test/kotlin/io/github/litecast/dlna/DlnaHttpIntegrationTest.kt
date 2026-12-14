@@ -137,13 +137,14 @@ class DlnaHttpIntegrationTest {
         val escaped = Xml.escape(url)
         for (content in listOf(escaped, Xml.escape(escaped), "<![CDATA[$escaped]]>")) {
             val meta = """<item xmlns:dc="urn:dc" xmlns:upnp="urn:upnp"><dc:title>晚风</dc:title>""" +
-                "<upnp:artist>歌手</upnp:artist><desc>${"x".repeat(1000)}</desc><upnp:albumArtURI>$content</upnp:albumArtURI></item>"
+                "<upnp:artist>歌手</upnp:artist><desc>${"x".repeat(1000)}</desc><upnp:albumArtURI>$content</upnp:albumArtURI>" +
+                "<desc>${"y".repeat(1000)}</desc></item>"
             val (status, _) = soap("SetAVTransportURI", "<CurrentURI>https://music.example/track.mp3</CurrentURI>" +
                 "<CurrentURIMetaData>${Xml.escape(meta)}</CurrentURIMetaData>", null)
             assertEquals(200, status)
             assertEquals(meta, av.metadata)
             assertEquals(DlnaTrackMetadata("晚风", "歌手", "", url), av.trackMetadata)
-            assertTrue(logs.contains("DLNA SetAVTransportURI CurrentURIMetaData=" + meta.take(1000)))
+            assertTrue(logs.contains("DLNA SetAVTransportURI CurrentURIMetaData=" + meta.take(2000)))
             assertTrue(logs.contains("DLNA title=晚风 artist=歌手 albumArtURI=$url"))
         }
         assertEquals(1, calls.count { it.startsWith("load:") })
