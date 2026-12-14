@@ -10,9 +10,17 @@
 
 </div>
 
-| Home | Video | AirPlay music |
+| Home | Video casting | AirPlay / DLNA music |
 |---|---|---|
-| ![Home](docs/screenshots/home.png) | ![Video](docs/screenshots/player-video.png) | ![Music](docs/screenshots/player-music.png) |
+| ![Graphite home screen with AirPlay and DLNA ready](docs/screenshots/home.png) | ![Video overlay with the title and stream quality](docs/screenshots/en-player-video.png) | ![Album artwork with a matching glow and synced lyrics](docs/screenshots/player-music-lyrics.png) |
+
+<details>
+<summary>More TV screenshots</summary>
+
+- [Pop-up permission](docs/screenshots/en-home-popup.png) · [Feedback with sample device details](docs/screenshots/en-feedback.png) · [Unreachable video](docs/screenshots/en-player-unreachable.png)
+- [AirPlay music](docs/screenshots/player-music.png) · [Music without cover art](docs/screenshots/player-music-no-cover.png)
+
+</details>
 
 ## Why
 

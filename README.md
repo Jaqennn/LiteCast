@@ -10,9 +10,18 @@
 
 </div>
 
-| 主页 | 视频投屏 | AirPlay 音乐 |
+| 主页 | 视频投屏 | AirPlay / DLNA 音乐 |
 |---|---|---|
-| ![主页](docs/screenshots/home.png) | ![视频](docs/screenshots/player-video.png) | ![音乐](docs/screenshots/player-music.png) |
+| ![冷钛石墨待机主页，AirPlay 和 DLNA 已就绪](docs/screenshots/home.png) | ![视频投屏的播放进度与清晰度](docs/screenshots/player-video.png) | ![封面光晕与逐行高亮的同步歌词](docs/screenshots/player-music-lyrics.png) |
+
+<details>
+<summary>更多电视界面截图</summary>
+
+- [自动弹出权限](docs/screenshots/home-popup.png) · [设置](docs/screenshots/settings.png) · [反馈页示例设备信息](docs/screenshots/feedback.png)
+- [AirPlay 音乐](docs/screenshots/player-music.png) · [无封面时的黑胶唱片](docs/screenshots/player-music-no-cover.png) · [屏幕镜像](docs/screenshots/player-mirror.png) · [配对码](docs/screenshots/player-pin.png)
+- [视频启动较慢](docs/screenshots/player-slow.png) · [连接重试](docs/screenshots/player-retry.png) · [播放失败](docs/screenshots/player-error.png)
+
+</details>
 
 ## 解决什么问题
 
