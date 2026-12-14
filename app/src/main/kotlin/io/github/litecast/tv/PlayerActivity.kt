@@ -125,7 +125,7 @@ class PlayerActivity : ComponentActivity() {
                 PlayerScreen(
                     svc = binding.service.value,
                     pin = pin.value,
-                    onFinish = ::finish,
+                    onFinish = ::finishPlayer,
                     surfaceVisible = surfaceVisible.value,
                     onSurfaceReady = { binding.service.value?.onPlayerSurfaceReady() },
                     onSurfaceGone = { binding.service.value?.onPlayerSurfaceDestroyed() },
@@ -159,13 +159,22 @@ class PlayerActivity : ComponentActivity() {
 
     override fun onPause() {
         releaseVisualSessionIfNeeded()
+        binding.service.value?.onPlayerPaused()
         super.onPause()
     }
 
     override fun onStop() {
-        binding.service.value?.let { if (it.pinCallback === pinCallback) it.pinCallback = null }
+        binding.service.value?.let {
+            it.onPlayerPaused()
+            if (it.pinCallback === pinCallback) it.pinCallback = null
+        }
         binding.unbind()
         super.onStop()
+    }
+
+    private fun finishPlayer() {
+        binding.service.value?.onPlayerPaused()
+        if (!isFinishing) finish()
     }
 
     private fun releaseVisualSessionIfNeeded() {
