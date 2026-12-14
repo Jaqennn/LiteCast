@@ -1,13 +1,19 @@
 package io.github.jqssun.airplay.renderer
 
+import android.annotation.SuppressLint
 import android.content.Context
+import android.media.MediaCodecInfo.CodecCapabilities
+import android.media.MediaFormat
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
 import android.view.Surface
 import androidx.media3.common.C
+import androidx.media3.common.Format
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
+import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import androidx.media3.common.Timeline
@@ -18,10 +24,18 @@ import androidx.media3.common.Tracks
 import androidx.media3.common.VideoSize
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.text.CueGroup
+import androidx.media3.common.util.MediaFormatUtil
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.exoplayer.DecoderReuseEvaluation
+import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.Renderer
+import androidx.media3.exoplayer.mediacodec.MediaCodecInfo
+import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.video.MediaCodecVideoRenderer
+import androidx.media3.exoplayer.video.VideoRendererEventListener
 import io.github.litecast.net.LanAwareDataSource
 import java.util.Locale
 
@@ -112,7 +126,7 @@ class AirPlayVideoPlayer(private val context: Context) {
     fun play(location: String, startPositionSeconds: Float, options: PlayOptions = PlayOptions()) = mainHandler.post {
         // recycling must not report the stopped sentinel: senders poll right after /play
         _stopInternal(reportStopped = false)
-        val builder = ExoPlayer.Builder(context)
+        val builder = ExoPlayer.Builder(context, _createRenderersFactory())
         // LiteCast: LAN and localhost (the HLS proxy) never go through a proxy set on the TV's
         // Wi-Fi; DLNA URLs also get a browser-like user agent and patient timeouts
         val http = DefaultHttpDataSource.Factory().setAllowCrossProtocolRedirects(true)
@@ -195,6 +209,80 @@ class AirPlayVideoPlayer(private val context: Context) {
             target = target.coerceAtMost(duration)
         }
         p.seekTo(target)
+    }
+
+    @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+    private fun _createRenderersFactory(): DefaultRenderersFactory = object : DefaultRenderersFactory(context) {
+        override fun buildVideoRenderers(
+            context: Context,
+            extensionRendererMode: Int,
+            mediaCodecSelector: MediaCodecSelector,
+            enableDecoderFallback: Boolean,
+            eventHandler: Handler,
+            eventListener: VideoRendererEventListener,
+            allowedVideoJoiningTimeMs: Long,
+            out: ArrayList<Renderer>,
+        ) {
+            val videoBuilder = MediaCodecVideoRenderer.Builder(context)
+                .setCodecAdapterFactory(getCodecAdapterFactory())
+                .setMediaCodecSelector(mediaCodecSelector)
+                .setAllowedJoiningTimeMs(allowedVideoJoiningTimeMs)
+                .setEnableDecoderFallback(enableDecoderFallback)
+                .setEventHandler(eventHandler)
+                .setEventListener(eventListener)
+                .setMaxDroppedFramesToNotify(MAX_DROPPED_VIDEO_FRAME_COUNT_TO_NOTIFY)
+            out.add(
+                object : MediaCodecVideoRenderer(videoBuilder) {
+                    @SuppressLint("InlinedApi")
+                    override fun getMediaFormat(
+                        format: Format,
+                        codecMimeType: String,
+                        codecMaxValues: CodecMaxValues,
+                        codecOperatingRate: Float,
+                        deviceNeedsNoPostProcessWorkaround: Boolean,
+                        tunnelingAudioSessionId: Int,
+                    ): MediaFormat {
+                        if (!needsBraviaAtvHevcNoAdaptivePlaybackWorkaround(codecMimeType)) {
+                            return super.getMediaFormat(
+                                format,
+                                codecMimeType,
+                                codecMaxValues,
+                                codecOperatingRate,
+                                deviceNeedsNoPostProcessWorkaround,
+                                tunnelingAudioSessionId,
+                            )
+                        }
+                        return buildHevcMediaFormatWithoutAdaptiveMaxSize(
+                            format = format,
+                            codecMimeType = codecMimeType,
+                            maxInputSize = codecMaxValues.inputSize,
+                            codecOperatingRate = codecOperatingRate,
+                            deviceNeedsNoPostProcessWorkaround = deviceNeedsNoPostProcessWorkaround,
+                            tunnelingAudioSessionId = tunnelingAudioSessionId,
+                        )
+                    }
+
+                    override fun canReuseCodec(
+                        codecInfo: MediaCodecInfo,
+                        oldFormat: Format,
+                        newFormat: Format,
+                    ): DecoderReuseEvaluation {
+                        if (needsBraviaAtvHevcNoAdaptivePlaybackWorkaround(codecInfo.codecMimeType) &&
+                            (oldFormat.width != newFormat.width || oldFormat.height != newFormat.height)
+                        ) {
+                            return DecoderReuseEvaluation(
+                                codecInfo.name,
+                                oldFormat,
+                                newFormat,
+                                DecoderReuseEvaluation.REUSE_RESULT_NO,
+                                DecoderReuseEvaluation.DISCARD_REASON_VIDEO_RESOLUTION_CHANGED,
+                            )
+                        }
+                        return super.canReuseCodec(codecInfo, oldFormat, newFormat)
+                    }
+                }
+            )
+        }
     }
 
     private fun _runOnMain(block: () -> Unit) {
@@ -421,4 +509,52 @@ class AirPlayVideoPlayer(private val context: Context) {
                 .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
                 .build()
     }
+}
+
+// Sony BRAVIA_ATV2 / BRAVIA_ATV3_4K shipped MediaTek OMX.MTK.VIDEO.DECODER.HEVC up to Android 9
+// (API 28), where KEY_MAX_WIDTH/KEY_MAX_HEIGHT triggers OMX_GoogleAndroidIndexPrepareForAdaptivePlayback
+// (SEAMLESS_PLAY) and fails 1080p HEVC decoding with MtkOmxVdec ERROR(0x80001001).
+internal fun needsBraviaAtvHevcNoAdaptivePlaybackWorkaround(
+    codecMimeType: String,
+    sdkInt: Int = Build.VERSION.SDK_INT,
+    device: String = Build.DEVICE,
+): Boolean =
+    codecMimeType == MimeTypes.VIDEO_H265 &&
+        sdkInt <= Build.VERSION_CODES.P &&
+        (device == "BRAVIA_ATV2" || device == "BRAVIA_ATV3_4K")
+
+@SuppressLint("InlinedApi")
+@androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+private fun buildHevcMediaFormatWithoutAdaptiveMaxSize(
+    format: Format,
+    codecMimeType: String,
+    maxInputSize: Int,
+    codecOperatingRate: Float,
+    deviceNeedsNoPostProcessWorkaround: Boolean,
+    tunnelingAudioSessionId: Int,
+): MediaFormat {
+    val mf = MediaFormat()
+    mf.setString(MediaFormat.KEY_MIME, codecMimeType)
+    mf.setInteger(MediaFormat.KEY_WIDTH, format.width)
+    mf.setInteger(MediaFormat.KEY_HEIGHT, format.height)
+    MediaFormatUtil.setCsdBuffers(mf, format.initializationData)
+    MediaFormatUtil.maybeSetFloat(mf, MediaFormat.KEY_FRAME_RATE, format.frameRate)
+    MediaFormatUtil.maybeSetInteger(mf, MediaFormat.KEY_ROTATION, format.rotationDegrees)
+    MediaFormatUtil.maybeSetColorInfo(mf, format.colorInfo)
+    MediaFormatUtil.maybeSetInteger(mf, MediaFormat.KEY_MAX_INPUT_SIZE, maxInputSize)
+    if (Build.VERSION.SDK_INT >= 23) {
+        mf.setInteger(MediaFormat.KEY_PRIORITY, 0)
+        if (codecOperatingRate != -1f) {
+            mf.setFloat(MediaFormat.KEY_OPERATING_RATE, codecOperatingRate)
+        }
+    }
+    if (deviceNeedsNoPostProcessWorkaround) {
+        mf.setInteger("no-post-process", 1)
+        mf.setInteger("auto-frc", 0)
+    }
+    if (tunnelingAudioSessionId != C.AUDIO_SESSION_ID_UNSET) {
+        mf.setFeatureEnabled(CodecCapabilities.FEATURE_TunneledPlayback, true)
+        mf.setInteger(MediaFormat.KEY_AUDIO_SESSION_ID, tunnelingAudioSessionId)
+    }
+    return mf
 }
