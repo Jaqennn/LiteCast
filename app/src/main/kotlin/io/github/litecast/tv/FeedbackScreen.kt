@@ -80,6 +80,7 @@ internal fun FeedbackScreen(onBack: () -> Unit) {
     val info = remember { DeviceInfo.current(context) }
     val report by Diagnostics.reports.collectAsState()
     val liveTrace = remember(report) { Diagnostics.nativeTraceText() }
+    val airPlayEvents by Diagnostics.airPlayEvents.collectAsState()
     val dlnaEvents by Diagnostics.dlnaEvents.collectAsState()
     LaunchedEffect(report?.id) { report?.let(Diagnostics::acknowledge) }
 
@@ -113,6 +114,7 @@ internal fun FeedbackScreen(onBack: () -> Unit) {
         info = info,
         report = report,
         liveTrace = liveTrace,
+        airPlayEvents = airPlayEvents,
         dlnaEvents = dlnaEvents,
         qrUrl = activeServer?.url,
         onOpenQr = { fullText ->
@@ -160,6 +162,7 @@ internal fun FeedbackContent(
     report: DiagnosticReport? = null,
     liveTrace: String = "",
     dlnaEvents: List<String> = emptyList(),
+    airPlayEvents: List<String> = emptyList(),
     qrUrl: String? = null,
     onOpenQr: ((String) -> Unit)? = null,
     onDismissQr: () -> Unit = {},
@@ -168,7 +171,9 @@ internal fun FeedbackContent(
     val nextFocus = remember { FocusRequester() }
     val qrButtonFocus = remember { FocusRequester() }
     val backFocus = remember { FocusRequester() }
-    val liveStagesSection = remember(liveTrace, dlnaEvents) { Diagnostics.feedbackStages(liveTrace, dlnaEvents) }
+    val liveStagesSection = remember(liveTrace, dlnaEvents, airPlayEvents) {
+        Diagnostics.feedbackStages(liveTrace, dlnaEvents, airPlayEvents)
+    }
     val hasReport = report != null
     val hasTrace = liveStagesSection.isNotEmpty()
     val hasContent = hasReport || hasTrace

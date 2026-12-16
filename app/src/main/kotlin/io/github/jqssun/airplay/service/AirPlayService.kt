@@ -15,6 +15,11 @@ import android.graphics.BitmapFactory
 import android.media.AudioAttributes
 import android.media.AudioFocusRequest
 import android.media.AudioManager
+import android.net.ConnectivityManager
+import android.net.LinkProperties
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.os.Binder
 import android.os.Build
 import android.os.Handler
@@ -49,6 +54,9 @@ import io.github.jqssun.airplay.audio.VolumeBroadcast
 import io.github.jqssun.airplay.bridge.LogListener
 import io.github.jqssun.airplay.bridge.NativeBridge
 import io.github.jqssun.airplay.bridge.RaopCallbackHandler
+import io.github.jqssun.airplay.discovery.AirPlayDiscoveryState
+import io.github.jqssun.airplay.discovery.AirPlayIdentity
+import io.github.jqssun.airplay.discovery.AirPlayMdnsTracker
 import io.github.jqssun.airplay.discovery.MdnsService
 import io.github.jqssun.airplay.discovery.NsdServiceManager
 import io.github.jqssun.airplay.discovery.UsbMdnsAdvertiser
@@ -64,6 +72,7 @@ import io.github.litecast.net.LanProxyBypass
 import io.github.jqssun.airplay.viewmodel.DebugInfo
 import io.github.litecast.LiteCast
 import io.github.litecast.diagnostics.Diagnostics
+import io.github.litecast.diagnostics.LanIpSelector
 import io.github.litecast.dlna.AvTransport
 import io.github.litecast.dlna.DlnaRenderer
 import io.github.litecast.dlna.MediaProbe
@@ -74,8 +83,6 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
-import java.net.NetworkInterface
-import java.security.SecureRandom
 import kotlin.math.abs
 import kotlin.math.pow
 import kotlin.math.roundToInt
@@ -162,6 +169,23 @@ open class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener
     private val _serverState = MutableStateFlow(ServerState.STOPPED)
     val serverState = _serverState.asStateFlow()
 
+    private val _discoveryState = MutableStateFlow(AirPlayDiscoveryState.STOPPED)
+    val discoveryState = _discoveryState.asStateFlow()
+
+    private val connectivityManager by lazy {
+        getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+    }
+    private var airplayNetworkCallback: ConnectivityManager.NetworkCallback? = null
+    private var legacyConnectivityReceiver: BroadcastReceiver? = null
+    private val _mdnsTracker = AirPlayMdnsTracker()
+    private var _activeMdnsServices: List<MdnsService> = emptyList()
+    private var _activeDeviceId = ""
+    private var _activeBoundPort = 0
+    private var _lastMdnsIp = ""
+    private var _mdnsRetryCount = 0
+    private val _refreshAirPlayNetworkTask = Runnable { _refreshAirPlayNetwork(forceReregister = false) }
+    private val _mdnsRetryRunnable = Runnable { _retryAirPlayMdns() }
+
     private val _connectionCount = MutableStateFlow(0)
     val connectionCount = _connectionCount.asStateFlow()
 
@@ -226,31 +250,52 @@ open class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener
     private val _audioFocusLock = Object()
     private var _audioFocusHeld = false
     private var _audioFocusRequest: Any? = null
-    private val _mirrorSessionGen = AtomicLong(0L)
+    private var _audioFocusGen = 0L
+    // Strictly monotonically increasing mirror session ID allocated on every mirror.session.start.
+    private val _mirrorSessionSeq = AtomicLong(0L)
+    private val _activeMirrorSessionId = AtomicLong(0L)
+    private val _mirrorSessionId = MutableStateFlow(0L)
+    val mirrorSessionId = _mirrorSessionId.asStateFlow()
+    private val _nativeMirrorRunCount = MutableStateFlow(0)
     @Volatile private var _mirrorSessionActive = false
     @Volatile private var _mirrorGateOpened = false
     @Volatile private var _pendingMirrorAudio: Pair<Int, Int>? = null
     private var _playerResumed = false
     private var _playerSurfaceReady = false
     private var _playerWindowFocused = false
-    private var _mirrorGateScheduledGen = -1L
+    private var _mirrorGateScheduledSid = 0L
     private val _mirrorGateRunnable = Runnable { _openMirrorHardwareGate() }
 
     private val _audioFocusListener = AudioManager.OnAudioFocusChangeListener { focusChange ->
         // Only tear down on permanent loss; transient focus dips (e.g. system chimes) must not kill casts.
         if (focusChange != AudioManager.AUDIOFOCUS_LOSS) return@OnAudioFocusChangeListener
+        val focusGen = synchronized(_audioFocusLock) { _audioFocusGen }
+        val lossSid = _activeMirrorSessionId.get()
+        val lossSeq = _mirrorSessionSeq.get()
         _trace("audio.focus.lost")
+        logAirPlayEvent("audio.focus.lost sid=$lossSid seq=$lossSeq")
         _mainHandler.post {
-            synchronized(_audioFocusLock) {
-                _audioFocusHeld = false
-                _audioFocusRequest = null
+            val stale = synchronized(_audioFocusLock) {
+                if (_audioFocusGen != focusGen) {
+                    true
+                } else {
+                    _audioFocusHeld = false
+                    _audioFocusRequest = null
+                    false
+                }
             }
+            if (stale || _mirrorSessionSeq.get() != lossSeq) return@post
             when {
                 _mirroringActive.value || _mirrorSessionActive || _videoPlaybackActive.value -> {
-                    releaseVisualSessionSync(RELEASE_TIMEOUT_MS)
+                    releaseVisualSessionSync(
+                        timeoutMs = RELEASE_TIMEOUT_MS,
+                        expectedMirrorSessionId = lossSid.takeIf { it != 0L },
+                        reason = "audio_focus_loss",
+                    )
                 }
                 _audioOnly.value -> {
                     _hardwareExecutor.execute {
+                        if (_mirrorSessionSeq.get() != lossSeq) return@execute
                         _trace("audio.output.stop.begin")
                         audioRenderer.stop()
                         _trace("audio.output.stop.done")
@@ -323,11 +368,19 @@ open class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener
         log(msg)
     }
 
+    private fun logAirPlayEvent(msg: String) {
+        Diagnostics.appendAirPlay(msg)
+        log(msg)
+    }
+
     private fun _trace(stage: String) {
         runCatching { NativeBridge.nativeTraceStage(stage) }
     }
 
+    fun traceStage(stage: String) = _trace(stage)
+
     private fun requestMediaAudioFocus(contentType: Int) = synchronized(_audioFocusLock) {
+        _audioFocusGen++
         _trace("audio.focus.request")
         val result = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val attrs = AudioAttributes.Builder()
@@ -373,8 +426,15 @@ open class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener
 
     fun onPlayerPaused() {
         _playerResumed = false
-        _playerWindowFocused = false
+        // LiteCast: a transient pause can resume without a new window focus callback.
         _trace("player.pause")
+        if (!_mirrorGateOpened) _cancelPendingMirrorGate()
+    }
+
+    fun onPlayerStopped() {
+        _playerResumed = false
+        _playerWindowFocused = false
+        if (!_mirrorGateOpened) _cancelPendingMirrorGate()
     }
 
     fun onPlayerSurfaceReady() {
@@ -401,11 +461,11 @@ open class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener
     }
 
     private fun _maybeArmMirrorGate() {
-        if (!_mirrorSessionActive || !_mirroringActive.value || _mirrorGateOpened) return
+        val sid = _activeMirrorSessionId.get()
+        if (sid == 0L || !_mirrorSessionActive || !_mirroringActive.value || _mirrorGateOpened) return
         if (!_playerResumed || !_playerSurfaceReady || !_playerWindowFocused) return
-        val gen = _mirrorSessionGen.get()
-        if (_mirrorGateScheduledGen == gen) return
-        _mirrorGateScheduledGen = gen
+        if (_mirrorGateScheduledSid == sid) return
+        _mirrorGateScheduledSid = sid
         _mainHandler.removeCallbacks(_mirrorGateRunnable)
         _trace("mirror.gate.wait")
         _mainHandler.postDelayed(_mirrorGateRunnable, MIRROR_GATE_DELAY_MS)
@@ -413,24 +473,24 @@ open class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener
 
     private fun _cancelPendingMirrorGate() {
         _mainHandler.removeCallbacks(_mirrorGateRunnable)
-        _mirrorGateScheduledGen = -1L
+        _mirrorGateScheduledSid = 0L
     }
 
     private fun _openMirrorHardwareGate() {
-        if (!_mirrorSessionActive || !_mirroringActive.value || _mirrorGateOpened) return
+        val sid = _activeMirrorSessionId.get()
+        if (sid == 0L || !_mirrorSessionActive || !_mirroringActive.value || _mirrorGateOpened) return
         if (!_playerResumed || !_playerSurfaceReady || !_playerWindowFocused) return
-        val gen = _mirrorSessionGen.get()
         _mirrorGateOpened = true
-        _mirrorGateScheduledGen = -1L
+        _mirrorGateScheduledSid = 0L
         _trace("mirror.gate.open")
         val pendingAudio = _pendingMirrorAudio
         _hardwareExecutor.execute {
-            if (_mirrorSessionGen.get() != gen || !_mirrorGateOpened) return@execute
+            if (_activeMirrorSessionId.get() != sid || !_mirrorGateOpened) return@execute
             if (pendingAudio != null) {
                 audioRenderer.start()
                 audioRenderer.setFormat(pendingAudio.first, pendingAudio.second)
             }
-            videoRenderer.openGateAndFlush()
+            videoRenderer.openGateAndFlush(sid)
         }
     }
 
@@ -438,20 +498,37 @@ open class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener
      * Synchronously releases active visual cast hardware (MIRROR or VIDEO) when leaving
      * PlayerActivity (e.g. switching TV input to HDMI). Potentially blocking MediaCodec/Oboe
      * calls run on [_hardwareExecutor] with a hard [timeoutMs] wait on the caller thread.
+     * When [expectedMirrorSessionId] is supplied, a stale teardown for an older mirror session
+     * is ignored and will never terminate a newer session.
      */
-    fun releaseVisualSessionSync(timeoutMs: Long = RELEASE_TIMEOUT_MS) {
+    fun releaseVisualSessionSync(
+        timeoutMs: Long = RELEASE_TIMEOUT_MS,
+        expectedMirrorSessionId: Long? = null,
+        reason: String = "unspecified",
+    ) {
         val hadVideo = _videoPlaybackActive.value
-        val hadMirror = _mirroringActive.value || _mirrorSessionActive
+        val currentSid = _activeMirrorSessionId.get()
+        if (expectedMirrorSessionId != null && (currentSid == 0L || currentSid != expectedMirrorSessionId)) {
+            logAirPlayEvent(
+                "player.release.ignored reason=$reason expectedSid=$expectedMirrorSessionId activeSid=$currentSid"
+            )
+            return
+        }
+        val hadMirror = _mirroringActive.value || _mirrorSessionActive || currentSid != 0L
         if (!hadVideo && !hadMirror) return
 
         _trace("player.pause.release.begin")
+        logAirPlayEvent(
+            "player.release.begin reason=$reason sid=$currentSid expectedSid=${expectedMirrorSessionId ?: -1} " +
+                "video=$hadVideo mirror=$hadMirror"
+        )
         _cancelPendingMirrorGate()
         _playerResumed = false
         _playerSurfaceReady = false
         _playerWindowFocused = false
 
         if (hadVideo) {
-            _endVideoPlaybackSync("Video stopped: player left foreground")
+            _endVideoPlaybackSync("Video stopped: $reason")
         }
 
         if (!hadMirror) {
@@ -459,28 +536,54 @@ open class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener
             return
         }
 
-        val gen = _mirrorSessionGen.incrementAndGet()
+        if (currentSid != 0L && !_activeMirrorSessionId.compareAndSet(currentSid, 0L)) {
+            logAirPlayEvent(
+                "player.release.ignored reason=concurrent_session_change expectedSid=$currentSid " +
+                    "activeSid=${_activeMirrorSessionId.get()}"
+            )
+            _trace("player.pause.release.done")
+            return
+        }
+        val releaseSeq = _mirrorSessionSeq.get()
         _mirrorSessionActive = false
         _mirrorGateOpened = false
         _pendingMirrorAudio = null
+        _mirrorSessionId.value = 0L
         _mirroringActive.value = false
         _audioOnly.value = false
         mediaSession?.isActive = false
-        videoRenderer.beginTeardown()
+        if (currentSid != 0L) {
+            videoRenderer.beginTeardown(currentSid)
+        } else {
+            videoRenderer.beginTeardown()
+        }
 
         val latch = CountDownLatch(1)
         _hardwareExecutor.execute {
             try {
-                _trace("codec.release.begin")
-                videoRenderer.releaseSessionSync()
-                _trace("codec.release.done")
-                _trace("audio.output.stop.begin")
-                audioRenderer.stop()
-                _trace("audio.output.stop.done")
-                abandonMediaAudioFocus()
-                _trace("mirror.disconnect")
-                if (_mirrorSessionGen.get() == gen) {
-                    disconnectClients()
+                if (currentSid != 0L) {
+                    _trace("codec.release.begin")
+                    videoRenderer.releaseSessionSync(currentSid)
+                    _trace("codec.release.done")
+                } else {
+                    _trace("codec.release.begin")
+                    videoRenderer.releaseSessionSync()
+                    _trace("codec.release.done")
+                }
+                if (_activeMirrorSessionId.get() == 0L && _mirrorSessionSeq.get() == releaseSeq) {
+                    _trace("audio.output.stop.begin")
+                    audioRenderer.stop()
+                    _trace("audio.output.stop.done")
+                    abandonMediaAudioFocus()
+                    _trace("mirror.disconnect")
+                    if (_activeMirrorSessionId.get() == 0L && _mirrorSessionSeq.get() == releaseSeq) {
+                        disconnectClients()
+                    }
+                } else {
+                    logAirPlayEvent(
+                        "player.release.skip-disconnect reason=newer_session_started " +
+                            "releasedSid=$currentSid activeSid=${_activeMirrorSessionId.get()}"
+                    )
                 }
             } finally {
                 latch.countDown()
@@ -493,6 +596,7 @@ open class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener
             false
         }
         _trace(if (completed) "player.pause.release.done" else "player.pause.release.timeout")
+        logAirPlayEvent("player.release.done reason=$reason sid=$currentSid completed=$completed")
     }
 
     override fun onLog(msg: String) {
@@ -787,9 +891,9 @@ open class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener
     protected open fun startAirplay(effectiveName: String) {
         NativeBridge.ensureLoaded()
         NativeBridge.nativeSetDiagnosticPath(Diagnostics.nativeTracePath())
-        nsdManager = NsdServiceManager(this).apply { acquireMulticastLock() }
 
         val hwAddr = getHwAddr()
+        val deviceId = AirPlayIdentity.formatDeviceId(hwAddr)
         val keyFile = filesDir.resolve("airplay.pem").absolutePath
         val nohold = prefs[Prefs.ALLOW_NEW_CONN]
         val requirePin = prefs[Prefs.REQUIRE_PIN]
@@ -821,6 +925,7 @@ open class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener
         videoRenderer.keyAllowFrameDrop = prefs[Prefs.KEY_ALLOW_FRAME_DROP]
         videoRenderer.selector.maxOperatingRate = Prefs.forced(prefs[Prefs.OPERATING_RATE])
         videoRenderer.stageCallback = { _trace(it) }
+        videoRenderer.diagnosticCallback = { logAirPlayEvent(it) }
         videoRenderer.recoveryFailedCallback = {
             _mainHandler.post {
                 if (_mirroringActive.value) android.widget.Toast.makeText(this,
@@ -855,16 +960,25 @@ open class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener
 
         val requestedPort = prefs[Prefs.SERVER_PORT]
         var port = NativeBridge.nativeStart(nativeHandle, requestedPort)
+        var usedFallbackPort = false
         if (port < 0) {
-            // LiteCast: a pre-installed receiver (e.g. 乐播) may already hold the port
-            log("Port $requestedPort is busy, falling back to a free port")
+            // LiteCast: a pre-installed receiver (e.g. 乐播 / built-in AirPlay) may already hold the port
+            _trace("server.bind.fail")
+            logAirPlayEvent("server.bind.fail requestedPort=$requestedPort reason=port_busy_or_bind_failed deviceid=$deviceId")
             port = NativeBridge.nativeStart(nativeHandle, 0)
+            usedFallbackPort = true
         }
         if (port < 0) {
+            _trace("server.bind.fail")
+            logAirPlayEvent("server.bind.fail requestedPort=0 reason=no_free_port deviceid=$deviceId")
             throw IllegalStateException("AirPlay could not bind a listening port")
         }
+        _trace("server.bind.ok")
+        logAirPlayEvent(
+            "server.bind.ok requestedPort=$requestedPort boundPort=$port fallback=$usedFallbackPort deviceid=$deviceId"
+        )
 
-        // register mdns services
+        // register mdns services using the actual bound port
         val raopTxt = NativeBridge.nativeGetRaopTxtRecords(nativeHandle) ?: emptyMap()
         val airplayTxt = NativeBridge.nativeGetAirplayTxtRecords(nativeHandle) ?: emptyMap()
         val raopName = NativeBridge.nativeGetRaopServiceName(nativeHandle) ?: "AirPlay"
@@ -874,17 +988,218 @@ open class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener
             if (advertiseAudio) add(MdnsService(raopName, "_raop._tcp", port, raopTxt))
             add(MdnsService(resolvedName, "_airplay._tcp", port, airplayTxt))
         }
-        if (prefs[Prefs.USB_ONLY]) {
-            usbAdvertiser = UsbMdnsAdvertiser(services) { iface, addr ->
-                log(if (iface == null) "USB link down" else "USB link up on $iface (${addr?.hostAddress})")
-            }.apply { start() }
-        } else {
-            nsdManager?.register(services)
-        }
+        _activeMdnsServices = services
+        _activeDeviceId = deviceId
+        _activeBoundPort = port
+        _lastMdnsIp = ""
+        _mdnsRetryCount = 0
 
         _serverState.value = ServerState.RUNNING
         _serverPort.value = port
+
+        if (prefs[Prefs.USB_ONLY]) {
+            _discoveryState.value = AirPlayDiscoveryState.NO_NETWORK
+            usbAdvertiser = UsbMdnsAdvertiser(services) { iface, addr ->
+                if (iface == null) {
+                    _discoveryState.value = AirPlayDiscoveryState.NO_NETWORK
+                    logAirPlayEvent("mdns.register.fail type=usb deviceid=$deviceId port=$port reason=usb_link_down")
+                } else {
+                    _discoveryState.value = AirPlayDiscoveryState.READY
+                    logAirPlayEvent("mdns.register.ok type=usb name=$resolvedName deviceid=$deviceId port=$port ip=${addr?.hostAddress.orEmpty()}")
+                }
+            }.apply { start() }
+        } else {
+            _registerAirPlayNetworkMonitor()
+            _refreshAirPlayNetwork(forceReregister = true)
+        }
+
         log("AirPlay server started on port $port")
+    }
+
+    fun retryDiscoveryIfNeeded() {
+        _mainHandler.post {
+            if (_serverState.value != ServerState.RUNNING || prefs[Prefs.USB_ONLY]) return@post
+            if (_discoveryState.value == AirPlayDiscoveryState.FAILED ||
+                _discoveryState.value == AirPlayDiscoveryState.NO_NETWORK
+            ) {
+                _mdnsRetryCount = 0
+                _refreshAirPlayNetwork(forceReregister = true)
+            }
+        }
+    }
+
+    private fun _registerAirPlayNetworkMonitor() {
+        _unregisterAirPlayNetworkMonitor()
+        val cb = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                _mainHandler.removeCallbacks(_refreshAirPlayNetworkTask)
+                _mainHandler.postDelayed(_refreshAirPlayNetworkTask, NETWORK_SETTLE_DELAY_MS)
+            }
+
+            override fun onLost(network: Network) {
+                _mainHandler.removeCallbacks(_refreshAirPlayNetworkTask)
+                _mainHandler.post(_refreshAirPlayNetworkTask)
+            }
+
+            override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
+                _mainHandler.removeCallbacks(_refreshAirPlayNetworkTask)
+                _mainHandler.post(_refreshAirPlayNetworkTask)
+            }
+        }
+        airplayNetworkCallback = cb
+        runCatching {
+            connectivityManager.registerNetworkCallback(
+                NetworkRequest.Builder()
+                    .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                    .build(),
+                cb,
+            )
+        }.onFailure {
+            logAirPlayEvent("mdns.network-monitor.fail reason=${it.javaClass.simpleName}:${it.message}")
+        }
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) {
+            @Suppress("DEPRECATION")
+            val filter = IntentFilter(ConnectivityManager.CONNECTIVITY_ACTION)
+            val receiver = object : BroadcastReceiver() {
+                override fun onReceive(context: Context, intent: Intent) {
+                    _mainHandler.removeCallbacks(_refreshAirPlayNetworkTask)
+                    _mainHandler.postDelayed(_refreshAirPlayNetworkTask, NETWORK_SETTLE_DELAY_MS)
+                }
+            }
+            legacyConnectivityReceiver = receiver
+            runCatching {
+                ContextCompat.registerReceiver(this, receiver, filter, ContextCompat.RECEIVER_EXPORTED)
+            }.onFailure {
+                legacyConnectivityReceiver = null
+            }
+        }
+    }
+
+    private fun _unregisterAirPlayNetworkMonitor() {
+        _mainHandler.removeCallbacks(_refreshAirPlayNetworkTask)
+        _mainHandler.removeCallbacks(_mdnsRetryRunnable)
+        airplayNetworkCallback?.let { cb ->
+            runCatching { connectivityManager.unregisterNetworkCallback(cb) }
+        }
+        airplayNetworkCallback = null
+        legacyConnectivityReceiver?.let { receiver ->
+            runCatching { unregisterReceiver(receiver) }
+        }
+        legacyConnectivityReceiver = null
+    }
+
+    private fun _refreshAirPlayNetwork(forceReregister: Boolean) {
+        if (_serverState.value != ServerState.RUNNING || prefs[Prefs.USB_ONLY]) return
+        if (_activeMdnsServices.isEmpty()) return
+
+        val ip = LanIpSelector.findLanIpv4(applicationContext)
+        if (ip.isNullOrBlank()) {
+            _mainHandler.removeCallbacks(_mdnsRetryRunnable)
+            val prevState = _discoveryState.value
+            runCatching { nsdManager?.release() }
+            nsdManager = null
+            _lastMdnsIp = ""
+            _discoveryState.value = _mdnsTracker.onNoNetwork()
+            if (forceReregister || prevState != AirPlayDiscoveryState.NO_NETWORK) {
+                _trace("mdns.register.fail")
+                logAirPlayEvent(
+                    "mdns.register.fail name=${_activeMdnsServices.lastOrNull()?.name.orEmpty()} " +
+                        "deviceid=$_activeDeviceId port=$_activeBoundPort ip=none reason=no_lan_ip"
+                )
+            }
+            return
+        }
+
+        val current = _discoveryState.value
+        val needsRegister = forceReregister ||
+            ip != _lastMdnsIp ||
+            current == AirPlayDiscoveryState.NO_NETWORK ||
+            current == AirPlayDiscoveryState.STOPPED ||
+            current == AirPlayDiscoveryState.FAILED
+        if (!needsRegister) return
+
+        _mainHandler.removeCallbacks(_mdnsRetryRunnable)
+        _lastMdnsIp = ip
+        _mdnsRetryCount = 0
+        _registerAirPlayMdns(ip)
+    }
+
+    private fun _retryAirPlayMdns() {
+        if (_serverState.value != ServerState.RUNNING || prefs[Prefs.USB_ONLY]) return
+        val ip = LanIpSelector.findLanIpv4(applicationContext)
+        if (ip.isNullOrBlank()) {
+            _refreshAirPlayNetwork(forceReregister = false)
+            return
+        }
+        _lastMdnsIp = ip
+        _registerAirPlayMdns(ip)
+    }
+
+    private fun _registerAirPlayMdns(ip: String) {
+        val services = _activeMdnsServices
+        if (services.isEmpty()) return
+
+        runCatching { nsdManager?.release() }
+        val manager = NsdServiceManager(this)
+        val lockHeld = manager.acquireMulticastLock()
+        nsdManager = manager
+
+        val gen = _mdnsTracker.beginRegistration(services.map { it.type }.toSet())
+        _discoveryState.value = _mdnsTracker.state
+        val deviceId = _activeDeviceId
+
+        val listener = object : NsdServiceManager.Listener {
+            override fun onRegisterBegin(service: MdnsService) {
+                _trace("mdns.register.begin")
+                logAirPlayEvent(
+                    "mdns.register.begin type=${service.type} name=${service.name} " +
+                        "deviceid=$deviceId port=${service.port} ip=$ip multicastLock=$lockHeld"
+                )
+            }
+
+            override fun onRegistered(service: MdnsService, registeredName: String) {
+                _mainHandler.post {
+                    if (_serverState.value != ServerState.RUNNING) return@post
+                    val next = _mdnsTracker.onRegistered(gen, service.type) ?: return@post
+                    _discoveryState.value = next
+                    if (next == AirPlayDiscoveryState.READY) {
+                        _mainHandler.removeCallbacks(_mdnsRetryRunnable)
+                        _mdnsRetryCount = 0
+                    }
+                    _trace("mdns.register.ok")
+                    logAirPlayEvent(
+                        "mdns.register.ok type=${service.type} name=${service.name} " +
+                            "registeredName=$registeredName deviceid=$deviceId port=${service.port} ip=$ip"
+                    )
+                }
+            }
+
+            override fun onRegisterFailed(service: MdnsService, errorCode: Int, error: Throwable?) {
+                _mainHandler.post {
+                    if (_serverState.value != ServerState.RUNNING) return@post
+                    // Both RAOP and AirPlay can fail in one attempt. Retry the pair only once.
+                    val alreadyFailed = _mdnsTracker.state == AirPlayDiscoveryState.FAILED
+                    val next = _mdnsTracker.onFailed(gen, service.type) ?: return@post
+                    _discoveryState.value = next
+                    val reason = error?.let { "${it.javaClass.simpleName}:${it.message}" }
+                        ?: "${NsdServiceManager.errorName(errorCode)}($errorCode)"
+                    _trace("mdns.register.fail")
+                    logAirPlayEvent(
+                        "mdns.register.fail type=${service.type} name=${service.name} " +
+                            "deviceid=$deviceId port=${service.port} ip=$ip reason=$reason"
+                    )
+                    if (!alreadyFailed && _mdnsRetryCount < MDNS_RETRY_DELAYS_MS.size) {
+                        val delayMs = MDNS_RETRY_DELAYS_MS[_mdnsRetryCount++]
+                        _mainHandler.removeCallbacks(_mdnsRetryRunnable)
+                        _mainHandler.postDelayed(_mdnsRetryRunnable, delayMs)
+                        logAirPlayEvent(
+                            "mdns.register.retry-scheduled attempt=$_mdnsRetryCount delayMs=$delayMs ip=$ip"
+                        )
+                    }
+                }
+            }
+        }
+        manager.register(services, listener)
     }
 
     private fun _orientationFollowsDevice(): Boolean =
@@ -921,6 +1236,11 @@ open class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener
     }
 
     private fun _failStart() {
+        _unregisterAirPlayNetworkMonitor()
+        _activeMdnsServices = emptyList()
+        _lastMdnsIp = ""
+        _mdnsRetryCount = 0
+        _mdnsTracker.resetStopped()
         audioRenderer.detachEngine()
         if (nativeHandle != 0L) {
             runCatching { NativeBridge.nativeStop(nativeHandle) }
@@ -933,6 +1253,7 @@ open class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener
         nsdManager = null
         _serverPort.value = 0
         _serverState.value = ServerState.ERROR
+        _discoveryState.value = AirPlayDiscoveryState.FAILED
     }
 
     fun stopServer() {
@@ -952,9 +1273,16 @@ open class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener
 
     private fun _shutdown() {
         _stopDlna()
+        _unregisterAirPlayNetworkMonitor()
+        _activeMdnsServices = emptyList()
+        _lastMdnsIp = ""
+        _mdnsRetryCount = 0
+        _discoveryState.value = _mdnsTracker.resetStopped()
         _serverPort.value = 0
         _cancelPendingMirrorGate()
-        _mirrorSessionGen.incrementAndGet()
+        _activeMirrorSessionId.set(0L)
+        _mirrorSessionId.value = 0L
+        _nativeMirrorRunCount.value = 0
         _mirrorSessionActive = false
         _mirrorGateOpened = false
         _pendingMirrorAudio = null
@@ -1191,12 +1519,12 @@ open class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener
     override fun onAudioFormat(ct: Int, spf: Int, usingScreen: Boolean) {
         clearPin()
         if (usingScreen) {
-            if (!_mirrorSessionActive) return
+            val sid = _activeMirrorSessionId.get()
+            if (sid == 0L || !_mirrorSessionActive) return
             _pendingMirrorAudio = ct to spf
-            val gen = _mirrorSessionGen.get()
             if (_mirrorGateOpened) {
                 _hardwareExecutor.execute {
-                    if (_mirrorSessionGen.get() != gen || !_mirrorGateOpened) return@execute
+                    if (_activeMirrorSessionId.get() != sid || !_mirrorGateOpened) return@execute
                     audioRenderer.start()
                     audioRenderer.setFormat(ct, spf)
                 }
@@ -1345,19 +1673,31 @@ open class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener
                 if (!_videoPlaybackActive.value) mediaSession?.isActive = false
             }
             // last client gone: release audio output devices to save power
-            if (_mirrorSessionActive) {
+            val sid = _activeMirrorSessionId.getAndSet(0L)
+            if (sid != 0L || _mirrorSessionActive) {
                 _mirrorSessionActive = false
-                _mirrorSessionGen.incrementAndGet()
                 _mirrorGateOpened = false
                 _pendingMirrorAudio = null
+                _mirrorSessionId.value = 0L
                 _mirroringActive.value = false
-                videoRenderer.beginTeardown()
-                _hardwareExecutor.execute { videoRenderer.stopSession() }
+                if (sid != 0L) {
+                    videoRenderer.beginTeardown(sid)
+                    _hardwareExecutor.execute { videoRenderer.stopSession(sid) }
+                } else {
+                    videoRenderer.beginTeardown()
+                }
             }
-            audioRenderer.stop()
+            val snapSeq = _mirrorSessionSeq.get()
+            _hardwareExecutor.execute {
+                if (_connectionCount.value == 0 && _activeMirrorSessionId.get() == 0L && _mirrorSessionSeq.get() == snapSeq) {
+                    audioRenderer.stop()
+                }
+            }
             _mainHandler.post {
-                _cancelPendingMirrorGate()
-                if (!_videoPlaybackActive.value && !_mirroringActive.value) abandonMediaAudioFocus()
+                if (_activeMirrorSessionId.get() == 0L && _mirrorSessionSeq.get() == snapSeq) {
+                    _cancelPendingMirrorGate()
+                    if (!_videoPlaybackActive.value && !_mirroringActive.value) abandonMediaAudioFocus()
+                }
             }
             _audioOnly.value = false
             _lastVideoPollAt = 0
@@ -1438,34 +1778,52 @@ open class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener
 
     override fun onMirrorRunning(running: Boolean) {
         if (running) {
-            val gen = _mirrorSessionGen.incrementAndGet()
+            _nativeMirrorRunCount.updateAndGet { it + 1 }
+            val sid = _mirrorSessionSeq.incrementAndGet()
+            _activeMirrorSessionId.set(sid)
+            _mirrorSessionId.value = sid
             _mirrorSessionActive = true
             _mirrorGateOpened = false
             _pendingMirrorAudio = null
             _trace("mirror.session.start")
+            logAirPlayEvent("mirror.session.start sid=$sid")
             // Arm the frame gate immediately on the native thread without starting MediaCodec or Oboe.
-            videoRenderer.armSessionGate()
+            videoRenderer.armSessionGate(sid)
             _setAudioOnly(false)
             _mainHandler.post {
-                if (_mirrorSessionGen.get() != gen || !_mirrorSessionActive) return@post
+                if (_activeMirrorSessionId.get() != sid || !_mirrorSessionActive) return@post
                 // LiteCast: newest cast wins over a DLNA video, and the player pops up
                 if (_videoPlaybackActive.value) _endVideoPlayback("Video stopped: mirroring started")
                 _mirroringActive.value = true
                 requestMediaAudioFocus(AudioAttributes.CONTENT_TYPE_MOVIE)
                 _trace("player.launch")
+                logAirPlayEvent("player.launch sid=$sid resumed=$_playerResumed")
                 launchVisualSession()
                 _maybeArmMirrorGate()
             }
         } else {
+            val sid = _activeMirrorSessionId.get()
+            val remaining = _nativeMirrorRunCount.updateAndGet { (it - 1).coerceAtLeast(0) }
+            if (remaining > 0) {
+                logAirPlayEvent("mirror.session.end.ignored reason=overlapping_session remaining=$remaining activeSid=$sid")
+                return
+            }
+            if (sid == 0L || !_activeMirrorSessionId.compareAndSet(sid, 0L)) {
+                logAirPlayEvent("mirror.session.end.ignored reason=already_inactive activeSid=$sid")
+                return
+            }
             _mirrorSessionActive = false
-            _mirrorSessionGen.incrementAndGet()
             _mirrorGateOpened = false
             _pendingMirrorAudio = null
-            _mainHandler.post { _cancelPendingMirrorGate() }
-            videoRenderer.beginTeardown()
-            _hardwareExecutor.execute { videoRenderer.stopSession() }
+            _mirrorSessionId.value = 0L
+            _mainHandler.post {
+                if (_activeMirrorSessionId.get() == 0L) _cancelPendingMirrorGate()
+            }
+            videoRenderer.beginTeardown(sid)
+            _hardwareExecutor.execute { videoRenderer.stopSession(sid) }
             _mirroringActive.value = false
             if (_connectionCount.value > 0) _setAudioOnly(true) else _setAudioOnly(false)
+            logAirPlayEvent("mirror.session.end sid=$sid")
         }
     }
 
@@ -1867,57 +2225,10 @@ open class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener
 
     // helpers
 
-    private fun getHwAddr(): ByteArray {
-        try {
-            val interfaces = NetworkInterface.getNetworkInterfaces()
-            for (iface in interfaces) {
-                if (iface.name.startsWith("wlan") || iface.name.startsWith("eth")) {
-                    val mac = iface.hardwareAddress
-                    if (isUsableMac(mac)) return mac!!
-                }
-            }
-        } catch (e: Exception) {
-            Log.w(TAG, "Failed to get hardware address", e)
-        }
-
-        // fall back to stable per-install random address
-        return persistedRandomMac()
-            ?: byteArrayOf(0xAA.toByte(), 0xBB.toByte(), 0xCC.toByte(), 0xDD.toByte(), 0xEE.toByte(), 0xFF.toByte())
-    }
-
-    private fun isUsableMac(mac: ByteArray?): Boolean =
-        mac != null && mac.size == 6 &&
-            mac.any { it != 0.toByte() } &&
-            !(mac[0] == 0x02.toByte() && mac.drop(1).all { it == 0.toByte() })
-
-    private fun persistedRandomMac(): ByteArray? {
-        macFromString(prefs.getString(Prefs.FALLBACK_MAC_ADDRESS, null))
-            ?.takeIf { isUsableMac(it) }?.let { return it }
-        repeat(10) {
-            val mac = randomAaiMac()
-            if (isUsableMac(mac)) {
-                prefs.edit().putString(Prefs.FALLBACK_MAC_ADDRESS, macToString(mac)).apply()
-                return mac
-            }
-        }
-        return null
-    }
-
-    // random locally-administered unicast MAC in AAI SLAP quadrant
-    private fun randomAaiMac(): ByteArray {
-        val mac = ByteArray(6).also { SecureRandom().nextBytes(it) }
-        mac[0] = ((mac[0].toInt() and 0xF0) or 0x0A).toByte()
-        return mac
-    }
-
-    private fun macToString(mac: ByteArray): String = mac.joinToString(":") { "%02x".format(it) }
-
-    private fun macFromString(s: String?): ByteArray? {
-        if (s == null) return null
-        return try {
-            s.split(":").map { it.toInt(16).toByte() }.toByteArray()
-        } catch (e: Exception) { null }
-    }
+    // Always use a LiteCast-exclusive persisted Locally Administered Unicast MAC (LAA) so
+    // AirPlay `deviceid` and `_raop._tcp` hwAddr never collide with a TV's built-in AirPlay service
+    // (on Android 5.x/API 22, NetworkInterface.hardwareAddress exposes the TV's real wlan0/eth0 MAC).
+    private fun getHwAddr(): ByteArray = AirPlayIdentity.loadOrCreateMac(prefs)
 
     private fun createNotificationChannel() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
@@ -1985,12 +2296,9 @@ open class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener
     }
 
     private fun launchVisualSession() {
-        if (shouldLaunchOnConnect()) launchMainActivity()
-    }
-
-    private fun launchMainActivity() {
-        Handler(Looper.getMainLooper()).post {
-            if (!shouldLaunchPlayerActivity(launchOnConnect = true, playerResumed = _playerResumed)) {
+        _mainHandler.post {
+            // LiteCast: a second singleTask launch pauses the player on some TVs.
+            if (!shouldLaunchPlayerActivity(launchOnConnect = shouldLaunchOnConnect(), playerResumed = _playerResumed)) {
                 _trace("player.launch.skip")
                 return@post
             }
@@ -2052,6 +2360,8 @@ open class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener
         private const val SERVER_RESTART_DEBOUNCE_MS = 500L
         private const val MIRROR_GATE_DELAY_MS = 500L
         private const val RELEASE_TIMEOUT_MS = 500L
+        private const val NETWORK_SETTLE_DELAY_MS = 500L
+        private val MDNS_RETRY_DELAYS_MS = longArrayOf(2_000L, 5_000L, 10_000L)
 
         // airplay volume is linear in dB along sender slider
         private fun _dbToFrac(db: Float) = if (db <= -144f) 0f else ((db + 30f) / 30f).coerceIn(0f, 1f)

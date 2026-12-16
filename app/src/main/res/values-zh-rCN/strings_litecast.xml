@@ -7,6 +7,9 @@
     <string name="lc_action_settings">设置</string>
 
     <string name="lc_status_airplay_ready">AirPlay 已就绪</string>
+    <string name="lc_status_airplay_starting">AirPlay 启动中…</string>
+    <string name="lc_status_airplay_no_network">AirPlay 没有网络</string>
+    <string name="lc_status_airplay_mdns_failed">AirPlay 广播失败</string>
     <string name="lc_status_airplay_off">AirPlay 未开启</string>
     <string name="lc_status_airplay_error">AirPlay 启动失败</string>
     <string name="lc_status_dlna_ready">DLNA 已就绪</string>

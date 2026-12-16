@@ -10,6 +10,9 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import org.json.JSONObject
 import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import java.util.UUID
 
 /** Local, bounded crash record. No network upload and no attempt to restart a dying process. */
@@ -19,6 +22,11 @@ object Diagnostics {
     val reports = current.asStateFlow()
     private val dlna = MutableStateFlow<List<String>>(emptyList())
     internal val dlnaEvents = dlna.asStateFlow()
+    private val airPlay = MutableStateFlow<List<String>>(emptyList())
+    internal val airPlayEvents = airPlay.asStateFlow()
+    private val eventTimeFmt = object : ThreadLocal<SimpleDateFormat>() {
+        override fun initialValue() = SimpleDateFormat("HH:mm:ss.SSS", Locale.ROOT)
+    }
 
     /** Current-process details for the user-initiated feedback export, including sender artwork URLs. */
     internal fun appendDlna(message: String) {
@@ -27,7 +35,23 @@ object Diagnostics {
         dlna.update { events -> events.takeLast(95) + line }
     }
 
-    internal fun feedbackStages(airPlay: String, dlnaEvents: List<String>): String = buildList {
+    /** Current-process AirPlay discovery, bind, video codec and player lifecycle events for feedback export. */
+    internal fun appendAirPlay(message: String) {
+        val time = eventTimeFmt.get()!!.format(Date())
+        val line = "$time ${message.take(2048)}"
+        airPlay.update { events -> events.takeLast(119) + line }
+    }
+
+    internal fun clearAirPlayEvents() {
+        airPlay.value = emptyList()
+    }
+
+    internal fun feedbackStages(
+        airPlay: String,
+        dlnaEvents: List<String>,
+        airPlayEvents: List<String> = emptyList(),
+    ): String = buildList {
+        if (airPlayEvents.isNotEmpty()) add("AirPlay 诊断事件 / AirPlay events\n" + airPlayEvents.joinToString("\n"))
         if (airPlay.isNotBlank()) add("AirPlay 当前运行阶段 / Current process stages\n" + airPlay.trim())
         if (dlnaEvents.isNotEmpty()) add("DLNA 运行日志 / DLNA events\n" + dlnaEvents.joinToString("\n"))
     }.joinToString("\n\n")

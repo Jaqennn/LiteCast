@@ -92,6 +92,7 @@ import io.github.jqssun.airplay.Prefs
 import io.github.jqssun.airplay.R
 import io.github.jqssun.airplay.get
 import io.github.jqssun.airplay.hasLocalNetwork
+import io.github.jqssun.airplay.discovery.AirPlayDiscoveryState
 import io.github.jqssun.airplay.observe
 import io.github.jqssun.airplay.ui.dpadFocus
 import io.github.jqssun.airplay.service.AirPlayService
@@ -180,9 +181,11 @@ class HomeActivity : ComponentActivity() {
     private fun ensureRunning(svc: AirPlayService, retryAfterPermission: Boolean = false) {
         if (!hasLocalNetwork()) return
         val prefs = getSharedPreferences(Prefs.NAME, MODE_PRIVATE)
-        if (prefs.getBoolean(LiteCast.PREF_RECEIVER_ENABLED, true) &&
-            !svc.isReceiverActive && (svc.serverState.value == AirPlayService.ServerState.STOPPED || retryAfterPermission)) {
+        if (!prefs.getBoolean(LiteCast.PREF_RECEIVER_ENABLED, true)) return
+        if (!svc.isReceiverActive && (svc.serverState.value == AirPlayService.ServerState.STOPPED || retryAfterPermission)) {
             ServiceBinding.startReceiver(this)
+        } else if (svc.serverState.value == AirPlayService.ServerState.RUNNING) {
+            svc.retryDiscoveryIfNeeded()
         }
     }
 }
@@ -200,6 +203,11 @@ internal data class HomeUi(
     val receiverPaused: Boolean,
     val packageName: String,
     val networkType: Int? = null,
+    val airplayDiscovery: AirPlayDiscoveryState = when (airplay) {
+        AirPlayService.ServerState.RUNNING -> AirPlayDiscoveryState.READY
+        AirPlayService.ServerState.ERROR -> AirPlayDiscoveryState.FAILED
+        AirPlayService.ServerState.STOPPED -> AirPlayDiscoveryState.STOPPED
+    },
 )
 
 @Composable
@@ -208,6 +216,7 @@ private fun HomeScreen(svc: AirPlayService?, onSettings: () -> Unit, onFeedback:
     val prefs = remember { context.getSharedPreferences(Prefs.NAME, Context.MODE_PRIVATE) }
     val name by remember { prefs.observe { this[Prefs.SERVER_NAME] } }.collectAsState(prefs[Prefs.SERVER_NAME])
     val serverState = svc?.serverState.collectOr(AirPlayService.ServerState.STOPPED)
+    val airplayDiscovery = svc?.discoveryState.collectOr(AirPlayDiscoveryState.STOPPED)
     val dlnaStatus = svc?.dlnaStatus.collectOr(DlnaRenderer.Status.STOPPED)
     val dlnaEnabled by remember { prefs.observe { getBoolean(LiteCast.PREF_DLNA_ENABLED, true) } }.collectAsState(true)
     val mirroring = svc?.mirroringActive.collectOr(false)
@@ -223,6 +232,7 @@ private fun HomeScreen(svc: AirPlayService?, onSettings: () -> Unit, onFeedback:
         ui = HomeUi(
             name = name,
             airplay = serverState,
+            airplayDiscovery = airplayDiscovery,
             dlna = dlnaStatus,
             dlnaEnabled = dlnaEnabled,
             ip = network.ip,
@@ -315,7 +325,17 @@ internal fun HomeContent(
                 Spacer(Modifier.height(width * .017f))
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(width * .0178f)) {
                     when (ui.airplay) {
-                        AirPlayService.ServerState.RUNNING -> StatusChip(stringResource(R.string.lc_status_airplay_ready), Tv.Accent, width)
+                        AirPlayService.ServerState.RUNNING -> when (ui.airplayDiscovery) {
+                            AirPlayDiscoveryState.READY ->
+                                StatusChip(stringResource(R.string.lc_status_airplay_ready), Tv.Accent, width)
+                            AirPlayDiscoveryState.REGISTERING ->
+                                StatusChip(stringResource(R.string.lc_status_airplay_starting), Tv.TextTertiary, width)
+                            AirPlayDiscoveryState.NO_NETWORK ->
+                                StatusChip(stringResource(R.string.lc_status_airplay_no_network), Tv.Error, width)
+                            AirPlayDiscoveryState.FAILED,
+                            AirPlayDiscoveryState.STOPPED ->
+                                StatusChip(stringResource(R.string.lc_status_airplay_mdns_failed), Tv.Error, width)
+                        }
                         AirPlayService.ServerState.ERROR -> StatusChip(stringResource(R.string.lc_status_airplay_error), Tv.Error, width)
                         AirPlayService.ServerState.STOPPED -> StatusChip(stringResource(R.string.lc_status_airplay_off), Tv.TextTertiary, width)
                     }

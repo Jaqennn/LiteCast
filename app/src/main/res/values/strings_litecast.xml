@@ -8,6 +8,9 @@
     <string name="lc_action_settings">Settings</string>
 
     <string name="lc_status_airplay_ready">AirPlay ready</string>
+    <string name="lc_status_airplay_starting">AirPlay starting…</string>
+    <string name="lc_status_airplay_no_network">AirPlay: no network</string>
+    <string name="lc_status_airplay_mdns_failed">AirPlay discovery failed</string>
     <string name="lc_status_airplay_off">AirPlay off</string>
     <string name="lc_status_airplay_error">AirPlay failed to start</string>
     <string name="lc_status_dlna_ready">DLNA ready</string>

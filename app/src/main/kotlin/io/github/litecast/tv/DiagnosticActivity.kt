@@ -55,7 +55,11 @@ class DiagnosticActivity : Activity() {
             null -> R.string.lc_diag_empty
             else -> R.string.lc_diag_start
         })
-        val stages = Diagnostics.feedbackStages(Diagnostics.nativeTraceText(), Diagnostics.dlnaEvents.value)
+        val stages = Diagnostics.feedbackStages(
+            Diagnostics.nativeTraceText(),
+            Diagnostics.dlnaEvents.value,
+            Diagnostics.airPlayEvents.value,
+        )
         val liveStages = if (stages.isEmpty()) "" else "\n\n$stages"
         val fullText = (report?.text() ?: Diagnostics.device(this)) + liveStages
         val deviceInfo = DeviceInfo.current(this)

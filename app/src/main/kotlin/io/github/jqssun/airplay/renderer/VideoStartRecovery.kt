@@ -7,6 +7,7 @@ internal class VideoStartRecovery<T>(
     private val failedAttempt: () -> Unit,
     private val exhausted: () -> Unit,
     private val maxBytes: Int = 4 * 1024 * 1024,
+    private val onError: (Exception) -> Unit = {},
 ) {
     private val frames = ArrayList<T>()
     private var bytes = 0
@@ -49,7 +50,8 @@ internal class VideoStartRecovery<T>(
                 try {
                     recover(frames.toList())
                     cancel()
-                } catch (_: Exception) {
+                } catch (e: Exception) {
+                    onError(e)
                     failedAttempt()
                     if (attempts < 3) scheduleNext(token)
                     else {

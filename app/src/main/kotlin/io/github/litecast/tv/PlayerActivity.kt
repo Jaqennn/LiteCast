@@ -5,7 +5,10 @@
 
 package io.github.litecast.tv
 
+import android.content.Context
+import android.content.Intent
 import android.os.Bundle
+import android.os.PowerManager
 import android.os.SystemClock
 import android.view.KeyEvent
 import android.view.SurfaceView
@@ -89,6 +92,7 @@ import io.github.jqssun.airplay.renderer.VideoTracksState
 import io.github.jqssun.airplay.service.AirPlayService
 import io.github.jqssun.airplay.service.VideoPlaybackInfo
 import io.github.jqssun.airplay.ui.VideoSurfaceView
+import io.github.litecast.diagnostics.Diagnostics
 import kotlinx.coroutines.delay
 
 /**
@@ -102,6 +106,8 @@ class PlayerActivity : ComponentActivity() {
     private val surfaceVisible = mutableStateOf(true)
     private var activeSurfaceView: SurfaceView? = null
     private var visualReleased = false
+    private var userLeaving = false
+    private var boundMirrorSessionId = 0L
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -113,6 +119,8 @@ class PlayerActivity : ComponentActivity() {
         }
         binding.onConnected = { svc ->
             svc.pinCallback = pinCallback
+            val sid = svc.mirrorSessionId.value
+            if (sid != 0L) boundMirrorSessionId = sid
             if (lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
                 svc.onPlayerResumed()
             }
@@ -125,14 +133,25 @@ class PlayerActivity : ComponentActivity() {
                 PlayerScreen(
                     svc = binding.service.value,
                     pin = pin.value,
-                    onFinish = ::finishPlayer,
                     surfaceVisible = surfaceVisible.value,
                     onSurfaceReady = { binding.service.value?.onPlayerSurfaceReady() },
                     onSurfaceGone = { binding.service.value?.onPlayerSurfaceDestroyed() },
                     onSurfaceView = { activeSurfaceView = it },
+                    onMirrorSessionBound = { sid -> if (sid != 0L) boundMirrorSessionId = sid },
+                    onFinishReason = ::finishWithReason,
+                    onFinish = { finishWithReason("compose") },
                 )
             }
         }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        userLeaving = false
+        visualReleased = false
+        surfaceVisible.value = true
+        Diagnostics.appendAirPlay("player.new-intent sid=$boundMirrorSessionId")
     }
 
     override fun onStart() {
@@ -143,8 +162,13 @@ class PlayerActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         visualReleased = false
+        userLeaving = false
         surfaceVisible.value = true
-        binding.service.value?.onPlayerResumed()
+        binding.service.value?.let { svc ->
+            val sid = svc.mirrorSessionId.value
+            if (sid != 0L) boundMirrorSessionId = sid
+            svc.onPlayerResumed()
+        }
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -154,42 +178,86 @@ class PlayerActivity : ComponentActivity() {
 
     override fun onUserLeaveHint() {
         super.onUserLeaveHint()
-        releaseVisualSessionIfNeeded()
+        userLeaving = true
+        releaseVisualSessionIfNeeded(reason = "user_leave")
     }
 
     override fun onPause() {
-        releaseVisualSessionIfNeeded()
+        val interactive = isScreenInteractive()
+        val releaseNow = !visualReleased &&
+            shouldReleaseVisualOnPause(isFinishing, isChangingConfigurations, interactive)
+        val action = when {
+            visualReleased -> "already_released"
+            isChangingConfigurations -> "config_change"
+            releaseNow && isFinishing -> "release_finishing"
+            releaseNow -> "release_screen_off"
+            else -> "defer_transient"
+        }
+        Diagnostics.appendAirPlay(
+            "player.pause isFinishing=$isFinishing userLeaving=$userLeaving " +
+                "changingConfig=$isChangingConfigurations interactive=$interactive " +
+                "sid=$boundMirrorSessionId action=$action"
+        )
         binding.service.value?.onPlayerPaused()
+        if (releaseNow) {
+            releaseVisualSessionIfNeeded(reason = if (isFinishing) "pause_finishing" else "pause_screen_off")
+        }
         super.onPause()
     }
 
     override fun onStop() {
+        if (!visualReleased && !isChangingConfigurations) {
+            releaseVisualSessionIfNeeded(reason = "stop")
+        }
         binding.service.value?.let {
-            it.onPlayerPaused()
+            it.onPlayerStopped()
             if (it.pinCallback === pinCallback) it.pinCallback = null
         }
         binding.unbind()
         super.onStop()
     }
 
-    private fun finishPlayer() {
-        binding.service.value?.onPlayerPaused()
+    private fun isScreenInteractive(): Boolean = runCatching {
+        (getSystemService(Context.POWER_SERVICE) as? PowerManager)?.isInteractive ?: true
+    }.getOrDefault(true)
+
+    private fun finishWithReason(reason: String) {
+        Diagnostics.appendAirPlay("player.finish isFinishing=$isFinishing reason=$reason sid=$boundMirrorSessionId")
+        binding.service.value?.let {
+            // A new cast can arrive before Android delivers the final onPause.
+            it.onPlayerPaused()
+            it.traceStage("player.finish")
+        }
         if (!isFinishing) finish()
     }
 
-    private fun releaseVisualSessionIfNeeded() {
+    private fun releaseVisualSessionIfNeeded(reason: String) {
         if (visualReleased) return
         val svc = binding.service.value ?: return
         // Pure AirPlay MUSIC is allowed to continue in the background until permanent AUDIOFOCUS_LOSS.
-        if (!svc.mirroringActive.value && !svc.videoPlaybackActive.value) return
+        val activeSid = svc.mirrorSessionId.value
+        val expectedSid = boundMirrorSessionId.takeIf { it != 0L } ?: activeSid.takeIf { it != 0L }
+        val mirrorOwned = svc.mirroringActive.value &&
+            (expectedSid == null || activeSid == 0L || activeSid == expectedSid)
+        val videoActive = svc.videoPlaybackActive.value
+        if (!mirrorOwned && !videoActive) return
         visualReleased = true
-        svc.releaseVisualSessionSync()
+        svc.releaseVisualSessionSync(
+            expectedMirrorSessionId = if (mirrorOwned) expectedSid else null,
+            reason = reason,
+        )
         activeSurfaceView?.visibility = View.GONE
         activeSurfaceView = null
         surfaceVisible.value = false
-        if (!isFinishing) finish()
+        finishWithReason(reason)
     }
 }
+
+internal fun shouldReleaseVisualOnPause(
+    isFinishing: Boolean,
+    isChangingConfigurations: Boolean,
+    isInteractive: Boolean,
+): Boolean = !isChangingConfigurations && (isFinishing || !isInteractive)
 
 private enum class Mode { PIN, VIDEO, MIRROR, MUSIC, PREPARING, IDLE }
 
@@ -201,29 +269,47 @@ internal fun PlayerScreen(
     onSurfaceReady: () -> Unit = {},
     onSurfaceGone: () -> Unit = {},
     onSurfaceView: (SurfaceView?) -> Unit = {},
+    onMirrorSessionBound: (Long) -> Unit = {},
+    onFinishReason: ((String) -> Unit)? = null,
     onFinish: () -> Unit,
 ) {
     // An unbound/replaced receiver owns a different session, including remembered
     // playback, pending polls, surfaces and seek state.
-    key(svc) { PlayerSession(svc, pin, onFinish, surfaceVisible, onSurfaceReady, onSurfaceGone, onSurfaceView) }
+    key(svc) {
+        PlayerSession(
+            svc = svc,
+            pin = pin,
+            onFinish = { reason -> onFinishReason?.invoke(reason) ?: onFinish() },
+            surfaceVisible = surfaceVisible,
+            onSurfaceReady = onSurfaceReady,
+            onSurfaceGone = onSurfaceGone,
+            onSurfaceView = onSurfaceView,
+            onMirrorSessionBound = onMirrorSessionBound,
+        )
+    }
 }
 
 @Composable
 private fun PlayerSession(
     svc: AirPlayService?,
     pin: String?,
-    onFinish: () -> Unit,
+    onFinish: (String) -> Unit,
     surfaceVisible: Boolean,
     onSurfaceReady: () -> Unit,
     onSurfaceGone: () -> Unit,
     onSurfaceView: (SurfaceView?) -> Unit,
+    onMirrorSessionBound: (Long) -> Unit,
 ) {
     val video = svc?.videoPlaybackActive.collectOr(false)
     val mirroring = svc?.mirroringActive.collectOr(false)
+    val mirrorSessionId = svc?.mirrorSessionId.collectOr(0L)
     val music = svc?.audioOnly.collectOr(false)
     val connections = svc?.connectionCount.collectOr(0)
     val track = svc?.trackInfo.collectOr(TrackInfo())
     val musicDuration = svc?.durationMs.collectOr(0L)
+    LaunchedEffect(mirrorSessionId) {
+        if (mirrorSessionId != 0L) onMirrorSessionBound(mirrorSessionId)
+    }
     // audio-only is also reported for a moment after mirroring stops; only real music gets a card
     val musicPlaying = music && connections > 0 && (track.title.isNotEmpty() || musicDuration > 0)
     val pending by produceState(false, svc) {
@@ -244,16 +330,16 @@ private fun PlayerSession(
     LaunchedEffect(mode, svc) {
         if (mode != Mode.IDLE || svc == null) return@LaunchedEffect
         delay(if (SystemClock.elapsedRealtime() - openedAt < 4000) 4000 else 1500)
-        onFinish()
+        onFinish("idle_timeout")
     }
 
     Box(Modifier.fillMaxSize().background(Color.Black).testTag("player-${mode.name}"), contentAlignment = Alignment.Center) {
         val receiver = svc ?: return@Box
         when (mode) {
             Mode.PIN -> PinView(pin.orEmpty())
-            Mode.VIDEO -> VideoView(receiver, onFinish, surfaceVisible, onSurfaceView)
-            Mode.MIRROR -> MirrorView(receiver, onFinish, surfaceVisible, onSurfaceReady, onSurfaceGone, onSurfaceView)
-            Mode.MUSIC -> AirPlayMusic(receiver, onFinish)
+            Mode.VIDEO -> VideoView(receiver, { onFinish("video_exit") }, surfaceVisible, onSurfaceView)
+            Mode.MIRROR -> MirrorView(receiver, { onFinish("back_mirror") }, surfaceVisible, onSurfaceReady, onSurfaceGone, onSurfaceView)
+            Mode.MUSIC -> AirPlayMusic(receiver) { onFinish("back_music") }
             Mode.PREPARING -> Waiting(stringResource(R.string.lc_player_preparing))
             Mode.IDLE -> Unit
         }
@@ -832,7 +918,10 @@ private fun MirrorView(
     BackHandler {
         val t = SystemClock.elapsedRealtime()
         if (t < backArmedUntil) {
-            svc.releaseVisualSessionSync()
+            svc.releaseVisualSessionSync(
+                expectedMirrorSessionId = svc.mirrorSessionId.value.takeIf { it != 0L },
+                reason = "back_mirror",
+            )
             onFinish()
         } else {
             backArmedUntil = t + 2500

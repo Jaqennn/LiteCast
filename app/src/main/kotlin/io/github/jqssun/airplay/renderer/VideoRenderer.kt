@@ -4,12 +4,54 @@ import android.content.Context
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaFormat
+import android.os.Build
 import android.util.Log
 import android.view.Surface
 import io.github.jqssun.airplay.renderer.DecoderSelector.Companion.videoCaps
+import java.nio.ByteBuffer
+import java.util.concurrent.atomic.AtomicLong
+
+internal interface VideoCodecHandle {
+    val name: String
+    fun configure(format: MediaFormat, surface: Surface)
+    fun start()
+    fun dequeueInputBuffer(timeoutUs: Long): Int
+    fun getInputBuffer(index: Int): ByteBuffer?
+    fun queueInputBuffer(index: Int, offset: Int, size: Int, presentationTimeUs: Long, flags: Int)
+    fun dequeueOutputBuffer(info: MediaCodec.BufferInfo, timeoutUs: Long): Int
+    fun releaseOutputBuffer(index: Int, render: Boolean)
+    fun releaseOutputBuffer(index: Int, renderTimestampNs: Long)
+    fun stop()
+    fun release()
+}
+
+private class PlatformVideoCodec(private val codec: MediaCodec) : VideoCodecHandle {
+    override val name: String get() = codec.name
+    override fun configure(format: MediaFormat, surface: Surface) = codec.configure(format, surface, null, 0)
+    override fun start() = codec.start()
+    override fun dequeueInputBuffer(timeoutUs: Long): Int = codec.dequeueInputBuffer(timeoutUs)
+    override fun getInputBuffer(index: Int): ByteBuffer? = codec.getInputBuffer(index)
+    override fun queueInputBuffer(index: Int, offset: Int, size: Int, presentationTimeUs: Long, flags: Int) =
+        codec.queueInputBuffer(index, offset, size, presentationTimeUs, flags)
+    override fun dequeueOutputBuffer(info: MediaCodec.BufferInfo, timeoutUs: Long): Int =
+        codec.dequeueOutputBuffer(info, timeoutUs)
+    override fun releaseOutputBuffer(index: Int, render: Boolean) = codec.releaseOutputBuffer(index, render)
+    override fun releaseOutputBuffer(index: Int, renderTimestampNs: Long) =
+        codec.releaseOutputBuffer(index, renderTimestampNs)
+    override fun stop() = codec.stop()
+    override fun release() = codec.release()
+}
+
+internal data class VideoCodecCandidate(
+    val name: String,
+    val isSoftware: Boolean,
+    val info: MediaCodecInfo? = null,
+)
 
 class VideoRenderer(ctx: Context) {
 
+    // Lock order invariant: whenever both are acquired, ALWAYS acquire [lock] before [gateLock].
+    // [beginTeardown] only acquires [gateLock] and never acquires [lock], preventing any AB-BA deadlock.
     private val lock = Object()
     private val gateLock = Object()
     private val surfaceLock = Object()
@@ -19,13 +61,28 @@ class VideoRenderer(ctx: Context) {
         setKeepAliveTime(5, java.util.concurrent.TimeUnit.SECONDS)
         allowCoreThreadTimeOut(true)
     }
+    private val implicitSessionSeq = AtomicLong(0L)
+    @Volatile private var activeSessionId = 0L
+
     private data class PendingFrame(val data: ByteArray, val ptsNs: Long, val h265: Boolean)
     var stageCallback: ((String) -> Unit)? = null
+    var diagnosticCallback: ((String) -> Unit)? = null
     var recoveryFailedCallback: (() -> Unit)? = null
+
+    internal var codecFactory: (String) -> VideoCodecHandle = { name ->
+        PlatformVideoCodec(MediaCodec.createByCodecName(name))
+    }
+    internal var testSurfaceProvider: (() -> Surface?)? = null
+    internal var testCandidateProvider: ((mime: String, h265: Boolean, swOnly: Boolean) -> VideoCodecCandidate?)? = null
+
     private val recovery = VideoStartRecovery<PendingFrame>(
         schedule = { delay, task ->
-            retryExecutor.schedule({ synchronized(lock) { if (!teardownRequested) task() } }, delay,
-                java.util.concurrent.TimeUnit.MILLISECONDS)
+            val scheduledSid = activeSessionId
+            retryExecutor.schedule({
+                synchronized(lock) {
+                    if (!teardownRequested && activeSessionId == scheduledSid) task()
+                }
+            }, delay, java.util.concurrent.TimeUnit.MILLISECONDS)
         },
         recover = { frames ->
             stageCallback?.invoke("video.decoder.retry")
@@ -40,17 +97,25 @@ class VideoRenderer(ctx: Context) {
         failedAttempt = { stopCodec() },
         exhausted = {
             stageCallback?.invoke("video.decoder.retry-exhausted")
+            diagnosticCallback?.invoke("video.codec.error stage=recovery-exhausted size=${videoWidth}x${videoHeight} sid=$activeSessionId")
             recoveryFailedCallback?.invoke()
+        },
+        onError = { e ->
+            Log.w(TAG, "Video recovery attempt failed", e)
+            _emitCodecError("recovery", e)
         },
     )
     val selector = DecoderSelector(ctx)
     private var avcDecoder: MediaCodecInfo? = null
     private var hevcDecoder: MediaCodecInfo? = null
     private var maxFps = 0
-    private var codec: MediaCodec? = null
+    private var codec: VideoCodecHandle? = null
     @Volatile private var displaySurface: Surface? = null
     @Volatile private var teardownRequested = false
     private var currentH265 = false
+    private var currentCodecIsSw = false
+    private var forceSoftwareForSession = false
+    private var consecutiveHwPreFrameErrors = 0
     private var videoWidth = 0
     private var videoHeight = 0
     private var firstFrameQueued = false
@@ -80,13 +145,17 @@ class VideoRenderer(ctx: Context) {
     private var _ptsBaseUs = Long.MIN_VALUE
     private var _wallBaseNs = 0L
 
+    internal fun currentSessionId(): Long = activeSessionId
+
     fun setResolution(w: Int, h: Int) = synchronized(lock) {
         if (w == videoWidth && h == videoHeight) return@synchronized
         recovery.cancel()
+        stopCodec()
         videoWidth = w
         videoHeight = h
-        pipeline.setVideoSize(w, h)
-        stopCodec()
+        if (testSurfaceProvider == null) {
+            pipeline.setVideoSize(w, h)
+        }
     }
 
     // doesn't restart codec; decoder renders into pipeline's own persistent surface
@@ -105,6 +174,8 @@ class VideoRenderer(ctx: Context) {
         avcDecoder = selector.avc()
         hevcDecoder = if (h265 != false) selector.hevc(avcDecoder, w, h, fps, force = h265 == true) else null
         maxFps = fps
+        forceSoftwareForSession = false
+        consecutiveHwPreFrameErrors = 0
         Log.i(TAG, "decoders: avc=${avcDecoder?.name} hevc=${hevcDecoder?.name}")
         hevcDecoder != null
     }
@@ -119,47 +190,87 @@ class VideoRenderer(ctx: Context) {
             .reduceOrNull { (w1, h1), (w2, h2) -> minOf(w1, w2) to minOf(h1, h2) } ?: (1920 to 1080)
 
     // codec per mirror session; pipeline persists across sessions unless released on foreground exit
-    fun startSession() {
-        teardownRequested = false
-        synchronized(gateLock) { gate.openImmediate() }
-        synchronized(lock) { recovery.cancel(); stopCodec(); _resetStats() }
-    }
-
-    fun armSessionGate() {
-        teardownRequested = false
-        synchronized(gateLock) { gate.armGate() }
-        synchronized(lock) { recovery.cancel(); stopCodec(); _resetStats() }
-    }
-
-    fun beginTeardown() {
-        teardownRequested = true
-        synchronized(gateLock) { gate.beginTeardown() }
-    }
-
-    fun openGateAndFlush() {
+    fun startSession(sessionId: Long = implicitSessionSeq.incrementAndGet()) {
         synchronized(lock) {
+            recovery.cancel()
+            stopCodec()
+            _resetStats()
+            forceSoftwareForSession = false
+            consecutiveHwPreFrameErrors = 0
+            synchronized(gateLock) {
+                activeSessionId = sessionId
+                teardownRequested = false
+                gate.openImmediate()
+            }
+        }
+    }
+
+    fun armSessionGate(sessionId: Long = implicitSessionSeq.incrementAndGet()) {
+        synchronized(lock) {
+            recovery.cancel()
+            stopCodec()
+            _resetStats()
+            forceSoftwareForSession = false
+            consecutiveHwPreFrameErrors = 0
+            synchronized(gateLock) {
+                activeSessionId = sessionId
+                teardownRequested = false
+                gate.armGate()
+            }
+        }
+    }
+
+    fun beginTeardown(sessionId: Long? = null) {
+        synchronized(gateLock) {
+            if (sessionId != null && sessionId != activeSessionId) return
+            teardownRequested = true
+            gate.beginTeardown()
+        }
+    }
+
+    fun openGateAndFlush(sessionId: Long? = null) {
+        synchronized(lock) {
+            if (sessionId != null && sessionId != activeSessionId) return
             if (teardownRequested) return
-            val buffered = synchronized(gateLock) { gate.openAndDrain() }
+            val buffered = synchronized(gateLock) {
+                if (teardownRequested || (sessionId != null && sessionId != activeSessionId)) return
+                gate.openAndDrain()
+            }
             for (frame in buffered) {
-                if (teardownRequested) return
+                if (teardownRequested || (sessionId != null && sessionId != activeSessionId)) return
                 _feedFrameLocked(frame.data, frame.ptsNs, frame.isH265)
             }
         }
     }
 
-    fun stopSession() {
-        teardownRequested = true
-        synchronized(gateLock) { gate.beginTeardown() }
-        synchronized(lock) { recovery.cancel(); stopCodec() }
-    }
-
-    fun releaseSessionSync() {
-        teardownRequested = true
-        synchronized(gateLock) { gate.beginTeardown() }
+    fun stopSession(sessionId: Long? = null) {
+        beginTeardown(sessionId)
         synchronized(lock) {
+            if (sessionId != null && sessionId != activeSessionId) return
+            synchronized(gateLock) {
+                if (sessionId != null && sessionId != activeSessionId) return
+                teardownRequested = true
+                gate.beginTeardown()
+            }
             recovery.cancel()
             stopCodec()
-            pipeline.release()
+        }
+    }
+
+    fun releaseSessionSync(sessionId: Long? = null) {
+        beginTeardown(sessionId)
+        synchronized(lock) {
+            if (sessionId != null && sessionId != activeSessionId) return
+            synchronized(gateLock) {
+                if (sessionId != null && sessionId != activeSessionId) return
+                teardownRequested = true
+                gate.beginTeardown()
+            }
+            recovery.cancel()
+            stopCodec()
+            if (testSurfaceProvider == null) {
+                pipeline.release()
+            }
             _resetStats()
         }
     }
@@ -197,10 +308,14 @@ class VideoRenderer(ctx: Context) {
 
     fun feedFrame(data: ByteArray, ntpTimeNs: Long, isH265: Boolean) {
         if (teardownRequested) return
-        val direct = synchronized(gateLock) { gate.offer(data, ntpTimeNs, isH265) }
+        val capturedSid: Long
+        val direct = synchronized(gateLock) {
+            capturedSid = activeSessionId
+            gate.offer(data, ntpTimeNs, isH265)
+        }
         if (!direct) return
         synchronized(lock) {
-            if (teardownRequested) return
+            if (teardownRequested || activeSessionId != capturedSid) return
             _feedFrameLocked(data, ntpTimeNs, isH265)
         }
     }
@@ -230,6 +345,7 @@ class VideoRenderer(ctx: Context) {
                     check(codec != null) { "video surface unavailable" }
                 } catch (e: Exception) {
                     Log.w(TAG, "Video startup failed; retrying after resource release", e)
+                    _emitCodecError("startup", e)
                     stopCodec()
                     stageCallback?.invoke("video.decoder.retry-scheduled")
                     recovery.begin(PendingFrame(data, ntpTimeNs, isH265), data.size)
@@ -239,8 +355,23 @@ class VideoRenderer(ctx: Context) {
             _feedToCodec(data, ntpTimeNs)
             drainOutput()
         } catch (e: Exception) {
-            Log.w(TAG, "Codec error, resetting", e)
+            val hadFirstFrame = firstOutputEmitted
+            val wasSw = currentCodecIsSw
+            Log.w(TAG, "Codec error, resetting (codec=$codecName firstFrame=$hadFirstFrame sw=$wasSw)", e)
+            _emitCodecError("decode", e, extra = "firstFrame=$hadFirstFrame sw=$wasSw")
             stopCodec()
+            if (!wasSw && !hadFirstFrame) {
+                consecutiveHwPreFrameErrors++
+                // Resolve the software candidate inside the guarded startCodec path.
+                if (consecutiveHwPreFrameErrors == HW_PRE_FRAME_ERROR_THRESHOLD) {
+                    forceSoftwareForSession = true
+                    Log.w(TAG, "Switching to software decoder after $consecutiveHwPreFrameErrors HW decode failures before first frame")
+                    diagnosticCallback?.invoke(
+                        "video.codec.fallback reason=hw_runtime_errors count=$consecutiveHwPreFrameErrors " +
+                            "size=${videoWidth}x${videoHeight} sid=$activeSessionId"
+                    )
+                }
+            }
         }
     }
 
@@ -292,52 +423,89 @@ class VideoRenderer(ctx: Context) {
         return false
     }
 
-    private fun startCodec(h265: Boolean) {
-        currentH265 = h265
+    private fun _acquireInputSurface(): Surface? {
+        testSurfaceProvider?.let { return it() }
         pipeline.start()
         pipeline.setVideoSize(videoWidth, videoHeight)
-        val s = pipeline.inputSurface ?: return
+        return pipeline.inputSurface
+    }
+
+    private fun _resolveCandidate(mime: String, h265: Boolean, swOnly: Boolean): VideoCodecCandidate? {
+        testCandidateProvider?.let { return it(mime, h265, swOnly) }
+        if (swOnly) {
+            val sw = selector.software(mime, videoWidth, videoHeight) ?: return null
+            return VideoCodecCandidate(name = sw.name, isSoftware = true, info = sw)
+        }
+        val info = (if (h265) hevcDecoder else avcDecoder) ?: return null
+        val isSw = info.name.lowercase().let { it.startsWith("omx.google.") || it.startsWith("c2.android.") }
+        return VideoCodecCandidate(name = info.name, isSoftware = isSw, info = info)
+    }
+
+    private fun startCodec(h265: Boolean) {
+        // Always release any existing MediaCodec instance BEFORE creating a new one so single-slot
+        // legacy hardware decoders (e.g. Amlogic Android 5.1.1) are never exhausted by overlapping instances.
+        stopCodec()
+        currentH265 = h265
+        val s = _acquireInputSurface()
+            ?: throw IllegalStateException("video surface unavailable")
         val mime = if (h265) DecoderSelector.HEVC else DecoderSelector.AVC
 
         firstFrameQueued = false
         firstOutputEmitted = false
         stageCallback?.invoke("codec.init")
+
+        val primary = if (forceSoftwareForSession) {
+            _resolveCandidate(mime, h265, swOnly = true)
+                ?: _resolveCandidate(mime, h265, swOnly = false)
+        } else {
+            _resolveCandidate(mime, h265, swOnly = false)
+        }
+
         try {
-            val info = (if (h265) hevcDecoder else avcDecoder) ?: error("no decoder selected for $mime")
-            _startWithLadder(info, mime, s, h265)
+            val candidate = primary ?: error("no decoder selected for $mime")
+            _startWithLadder(candidate, mime, s, h265)
         } catch (e: Exception) {
+            _emitCodecError("hw-start", e, codecOverride = primary?.name)
+            stopCodec()
             // strict hw decoders reject configs beyond their real limits (or no hw decoder was found)
-            val sw = selector.software(mime, videoWidth, videoHeight) ?: throw e
-            Log.w(TAG, "Hardware decoder failed, trying software fallback", e)
+            val sw = _resolveCandidate(mime, h265, swOnly = true)
+            if (sw == null || sw.name == primary?.name) throw e
+            Log.w(TAG, "Hardware decoder failed (${primary?.name}), trying software fallback (${sw.name})", e)
             _startWithLadder(sw, mime, s, h265)
         }
         Log.i(TAG, "Video codec started: $mime ${videoWidth}x${videoHeight} ($codecName)")
     }
 
-    private fun _startWithLadder(info: MediaCodecInfo, mime: String, s: Surface, h265: Boolean) {
+    private fun _startWithLadder(candidate: VideoCodecCandidate, mime: String, s: Surface, h265: Boolean) {
         var tryNum = 0
         while (true) {
-            val format = _format(mime, info)
-            val more = selector.lowLatencyOptions(format, info, mime, tryNum)
+            val format = _format(mime, candidate.info)
+            val more = if (candidate.info != null) {
+                selector.lowLatencyOptions(format, candidate.info, mime, tryNum)
+            } else {
+                false
+            }
             try {
-                _startDecoder(MediaCodec.createByCodecName(info.name), format, s, h265)
+                // Defensive release before each configure retry so old instances never linger.
+                stopCodec()
+                _startDecoder(codecFactory(candidate.name), format, s, h265, candidate.isSoftware)
                 return
             } catch (e: Exception) {
                 if (!more) throw e
-                Log.w(TAG, "configure try $tryNum failed: $format", e)
+                Log.w(TAG, "configure try $tryNum failed (${candidate.name}): $format", e)
                 tryNum++
             }
         }
     }
 
-    private fun _format(mime: String, info: MediaCodecInfo) = MediaFormat.createVideoFormat(mime, videoWidth, videoHeight).apply {
+    private fun _format(mime: String, info: MediaCodecInfo?) = MediaFormat.createVideoFormat(mime, videoWidth, videoHeight).apply {
         setInteger(MediaFormat.KEY_FRAME_RATE, maxFps)
-        if (selector.adaptive(info, mime)) {
+        if (info != null && selector.adaptive(info, mime)) {
             setInteger(MediaFormat.KEY_MAX_WIDTH, videoWidth)
             setInteger(MediaFormat.KEY_MAX_HEIGHT, videoHeight)
         }
         setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, maxOf(videoWidth * videoHeight * 3 / 4, 1024 * 1024))
-        if (enforceSdr) {
+        if (enforceSdr && Build.VERSION.SDK_INT >= 24) {
             setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709)
             setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
             setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
@@ -347,21 +515,27 @@ class VideoRenderer(ctx: Context) {
         }
     }
 
-    private fun _startDecoder(c: MediaCodec, format: MediaFormat, surface: Surface, h265: Boolean) {
+    private fun _startDecoder(c: VideoCodecHandle, format: MediaFormat, surface: Surface, h265: Boolean, isSoftware: Boolean) {
         try {
-            c.configure(format, surface, null, 0)
+            c.configure(format, surface)
             c.start()
         } catch (e: Exception) {
+            try { c.stop() } catch (_: Exception) {}
             try { c.release() } catch (_: Exception) {}
             throw e
         }
         codec = c
+        currentCodecIsSw = isSoftware
         codecName = (if (h265) "H.265" else "H.264") + " (${c.name})"
         stageCallback?.invoke("codec.start")
+        diagnosticCallback?.invoke(
+            "video.codec.name codec=$codecName size=${videoWidth}x${videoHeight} sw=$isSoftware sid=$activeSessionId"
+        )
     }
 
     private fun stopCodec() {
         firstOutputEmitted = false
+        currentCodecIsSw = false
         _frameIntervalIdx = 0
         _frameIntervalCount = 0
         _lastOutputFrameNs = 0L
@@ -378,15 +552,10 @@ class VideoRenderer(ctx: Context) {
     private fun drainOutput() {
         val c = codec ?: return
         val info = MediaCodec.BufferInfo()
-        while (true) {
+        while (!teardownRequested) {
             val idx = c.dequeueOutputBuffer(info, 0)
             if (idx == MediaCodec.INFO_TRY_AGAIN_LATER) break
             if (idx < 0) continue // INFO_OUTPUT_FORMAT_CHANGED / INFO_OUTPUT_BUFFERS_CHANGED
-            if (!firstOutputEmitted) {
-                firstOutputEmitted = true
-                stageCallback?.invoke("codec.first_frame")
-            }
-            _recordOutputFrameTime()
             if (scheduledOutputBufferRelease && info.presentationTimeUs > 0L) {
                 // schedule frame at VSYNC matching its NTP presentation time; re-anchor on clock jumps/drift
                 val ptsUs = info.presentationTimeUs
@@ -401,7 +570,26 @@ class VideoRenderer(ctx: Context) {
             } else {
                 c.releaseOutputBuffer(idx, true)
             }
+            if (!firstOutputEmitted) {
+                firstOutputEmitted = true
+                consecutiveHwPreFrameErrors = 0
+                stageCallback?.invoke("video.first-frame")
+                diagnosticCallback?.invoke(
+                    "video.first-frame codec=$codecName size=${videoWidth}x${videoHeight} sw=$currentCodecIsSw sid=$activeSessionId"
+                )
+            }
+            _recordOutputFrameTime()
         }
+    }
+
+    private fun _emitCodecError(stage: String, error: Throwable, codecOverride: String? = null, extra: String = "") {
+        val name = (codecOverride ?: codecName).ifBlank { "none" }
+        val summary = errorSummary(error)
+        val suffix = if (extra.isNotBlank()) " $extra" else ""
+        stageCallback?.invoke("video.codec.error")
+        diagnosticCallback?.invoke(
+            "video.codec.error stage=$stage codec=$name size=${videoWidth}x${videoHeight} error=$summary$suffix sid=$activeSessionId"
+        )
     }
 
     fun release() = releaseSessionSync()
@@ -438,5 +626,12 @@ class VideoRenderer(ctx: Context) {
         private const val FEED_WAIT_US = 20_000L
         private const val FEED_RETRIES = 10
         private const val FIRST_FEED_RETRIES = 50
+        internal const val HW_PRE_FRAME_ERROR_THRESHOLD = 2
+
+        internal fun errorSummary(error: Throwable): String {
+            val type = error.javaClass.simpleName.ifEmpty { error.javaClass.name }
+            val msg = error.message?.replace('\n', ' ')?.trim()?.take(160).orEmpty()
+            return if (msg.isEmpty()) type else "$type: $msg"
+        }
     }
 }
