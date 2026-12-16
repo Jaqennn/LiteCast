@@ -371,6 +371,12 @@ open class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener
         _maybeArmMirrorGate()
     }
 
+    fun onPlayerPaused() {
+        _playerResumed = false
+        _playerWindowFocused = false
+        _trace("player.pause")
+    }
+
     fun onPlayerSurfaceReady() {
         val wasReady = _playerSurfaceReady
         _playerSurfaceReady = true
@@ -1984,6 +1990,10 @@ open class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener
 
     private fun launchMainActivity() {
         Handler(Looper.getMainLooper()).post {
+            if (!shouldLaunchPlayerActivity(launchOnConnect = true, playerResumed = _playerResumed)) {
+                _trace("player.launch.skip")
+                return@post
+            }
             // LiteCast: the full-screen TV player replaces the upstream activity
             val launchIntent = LiteCast.playerIntent(this)
             try {
@@ -2049,3 +2059,8 @@ open class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener
         private fun _clientGain(frac: Float) = if (frac <= 0f) 0f else 10f.pow(_fracToDb(frac) / 20f)
     }
 }
+
+internal fun shouldLaunchPlayerActivity(
+    launchOnConnect: Boolean,
+    playerResumed: Boolean,
+): Boolean = launchOnConnect && !playerResumed
