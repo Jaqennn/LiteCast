@@ -275,9 +275,17 @@ internal class LogShareServer private constructor(
         if (!closed.compareAndSet(false, true)) return
         runCatching { serverSocket.close() }
         workers.shutdownNow()
+        // A blocked accept() can keep the port listening briefly after close() returns.
+        // Wait for that thread to unwind, with a short bound since the UI can call close().
+        try {
+            acceptThread.join(ACCEPT_CLOSE_TIMEOUT_MS)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+        }
     }
 
     companion object {
+        private const val ACCEPT_CLOSE_TIMEOUT_MS = 50L
         private const val CLIENT_READ_TIMEOUT_MS = 2500
         private const val MAX_LINE_BYTES = 4096
         private const val MAX_HEADER_LINES = 32
