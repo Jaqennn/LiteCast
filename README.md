@@ -79,6 +79,7 @@
 | 电视 | 系统 | 情况 |
 |---|---|---|
 | 索尼 X90J 国行（系统里的型号写作 BRAVIA 4K VH2） | Android 12 | ✅ 作者自用（0.2.1）：屏幕镜像、AirPlay 视频和音乐、视频 App 投屏都正常，抖音投屏 1080P；关机重启后不用打开轻投，直接投 B 站也正常；和乐播同时开着不冲突。镜像时在手机上放高清视频会有点卡，看视频建议用 App 里的投屏按钮 |
+| 小米电视 MiTV-ANTL0（Amlogic） | Android 5.1.1（API 22） | ✅ 用户实测 0.3.1 的 AirPlay 修复，屏幕镜像正常，连接约一秒后弹回或闪退的问题已解决。 |
 
 你的电视能用或不能用，都欢迎 [在 GitHub 上提交机型反馈](https://github.com/Jaqennn/LiteCast/issues/new?template=device.yml)，也可以在社媒私信轻投作者。
 
@@ -329,7 +330,9 @@ cd LiteCast
 
 为了支持 Android 5.x，Compose 停在 1.9（BOM 2025.11.01）、Media3 停在 1.8：这两个库更新的版本要求 Android 6.0。升级它们之前先确认 minSdk 还是 21。
 
-**发布新版本**：签名钥匙存在仓库的加密 Secrets 里（`KEYSTORE_BASE64` 是 `base64 -w0 litecast-release.jks` 的输出，另外三个是 `KEYSTORE_PASSWORD`、`KEY_ALIAS`、`KEY_PASSWORD`）。改好 `app/build.gradle.kts` 里的 `versionCode` 和 `versionName`，把发布说明写进 `docs/release-notes/<版本号>.md`，以 `release:` 开头的提交标题合并到 main，完整 Build 检查通过后会自动发布；也可以在 Actions → Release → Run workflow 手动运行：它会跑测试、签名打包、核对证书指纹，再创建 `v<版本号>` 发布页，附上 `LiteCast.apk` 和它的 SHA-256。勾选 dry run 只打包检查、不发布。每个版本都叫 `LiteCast.apk`，README 里的下载链接才会一直指向最新版。发布后，把新的 LiteCast.apk 传到蓝奏云文件夹「轻投LiteCast」，删掉旧的，国内备用下载才是最新的。
+**发布新版本** 请遵循 [发版规范](AGENTS.md)。功能提交在 `main` 上通过完整 Build 检查后，递增 `app/build.gradle.kts` 的 `versionCode` 和 `versionName`，在 [CHANGELOG.md](CHANGELOG.md) 顶部按模板增加 `## x.y.z` 中文段落。用 `python3 tools/extract_changelog.py CHANGELOG.md x.y.z <versionCode>` 预览发布说明，然后以 `release: x.y.z` 为提交标题推送到 `main`。不要提前创建或推送标签。
+
+发版提交再次通过 Build 后，Release 工作流会提取更新日志、运行测试、签名打包、核对证书指纹，并自动创建 `vx.y.z` 标签和 GitHub Release。每个版本都提供 `LiteCast.apk` 和对应的 SHA-256，方便使用固定下载链接。签名密钥保存在仓库的加密 Secrets 里（`KEYSTORE_BASE64` 是 `base64 -w0 litecast-release.jks` 的输出，另外三个是 `KEYSTORE_PASSWORD`、`KEY_ALIAS`、`KEY_PASSWORD`）。在 Actions → Release → Run workflow 勾选 dry run 可只做打包检查。发布后，另行更新蓝奏云「轻投LiteCast」文件夹中的备用安装包。
 
 在自己电脑上打包：在 `local.properties` 里写上
 

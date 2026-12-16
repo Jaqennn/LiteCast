@@ -61,7 +61,9 @@ The app decides the quality: DLNA only hands the TV a URL (Bilibili gives third-
 - Not supported: Android 4.4 and older; non-Android systems such as Samsung Tizen, LG webOS and the VIDAA system on some Hisense TVs; old TVs that cannot install apps at all. Huawei and Honor smart screens have not been tried
 - How to tell: Settings → About shows an Android version, or the TV can install third-party app stores
 
-Tested: Sony X90J (Chinese market, Android 12; the system reports the model as BRAVIA 4K VH2), the author's own TV, on 0.2.1 — mirroring, AirPlay video and music and DLNA all work (Douyin casts at 1080p), alongside Lebo. Android 5.0–5.1 has not been tried on a real TV yet. Please [report your TV](https://github.com/Jaqennn/LiteCast/issues/new?template=device.yml), working or not.
+Tested on the author's Sony X90J (Chinese market, BRAVIA 4K VH2, Android 12) with 0.2.1. Mirroring, AirPlay video and music and DLNA all work alongside Lebo, including Douyin casts at 1080p.
+
+On a Xiaomi MiTV-ANTL0 (Amlogic, Android 5.1.1, API 22), a user verified the AirPlay fix included in 0.3.1. Screen mirroring now stays connected past the first second without exiting or crashing. Please [report your TV](https://github.com/Jaqennn/LiteCast/issues/new?template=device.yml) whether it works or fails.
 
 ## Download
 
@@ -141,7 +143,7 @@ git clone --recursive https://github.com/Jaqennn/LiteCast.git
 ./gradlew testDebugUnitTest
 ```
 
-To keep Android 5.x, Compose stays on 1.9 (BOM 2025.11.01) and Media3 on 1.8; their newer versions need Android 6.0. Release signing and CI secrets are described in the [Chinese README](README.md#从源码构建).
+To keep Android 5.x support, Compose stays on 1.9 (BOM 2025.11.01) and Media3 on 1.8. Their newer versions need Android 6.0. Follow the [release process](AGENTS.md) and add release notes to the [Chinese changelog](CHANGELOG.md). The [Chinese README](README.md#从源码构建) describes release signing and CI secrets.
 
 ## About
 
