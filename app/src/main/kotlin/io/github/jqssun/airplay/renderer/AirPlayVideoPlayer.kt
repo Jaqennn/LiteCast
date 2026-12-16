@@ -33,6 +33,7 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.Renderer
 import androidx.media3.exoplayer.mediacodec.MediaCodecInfo
 import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
+import androidx.media3.exoplayer.mediacodec.MediaCodecUtil
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.video.MediaCodecVideoRenderer
 import androidx.media3.exoplayer.video.VideoRendererEventListener
@@ -126,7 +127,11 @@ class AirPlayVideoPlayer(private val context: Context) {
     fun play(location: String, startPositionSeconds: Float, options: PlayOptions = PlayOptions()) = mainHandler.post {
         // recycling must not report the stopped sentinel: senders poll right after /play
         _stopInternal(reportStopped = false)
-        val builder = ExoPlayer.Builder(context, _createRenderersFactory())
+        val builder = if (needsBraviaAtvHevcNoAdaptivePlaybackDevice()) {
+            ExoPlayer.Builder(context, _createRenderersFactory())
+        } else {
+            ExoPlayer.Builder(context)
+        }
         // LiteCast: LAN and localhost (the HLS proxy) never go through a proxy set on the TV's
         // Wi-Fi; DLNA URLs also get a browser-like user agent and patient timeouts
         val http = DefaultHttpDataSource.Factory().setAllowCrossProtocolRedirects(true)
@@ -511,21 +516,31 @@ class AirPlayVideoPlayer(private val context: Context) {
     }
 }
 
-// Sony BRAVIA_ATV2 / BRAVIA_ATV3_4K shipped MediaTek OMX.MTK.VIDEO.DECODER.HEVC up to Android 9
-// (API 28), where KEY_MAX_WIDTH/KEY_MAX_HEIGHT triggers OMX_GoogleAndroidIndexPrepareForAdaptivePlayback
+// Sony BRAVIA_ATV2 / BRAVIA_ATV3_4K (including regional suffixes such as BRAVIA_ATV3_4K_CN)
+// shipped MediaTek OMX.MTK.VIDEO.DECODER.HEVC up to Android 9 (API 28), where
+// KEY_MAX_WIDTH/KEY_MAX_HEIGHT triggers OMX_GoogleAndroidIndexPrepareForAdaptivePlayback
 // (SEAMLESS_PLAY) and fails 1080p HEVC decoding with MtkOmxVdec ERROR(0x80001001).
+internal fun needsBraviaAtvHevcNoAdaptivePlaybackDevice(
+    sdkInt: Int = Build.VERSION.SDK_INT,
+    device: String = Build.DEVICE,
+): Boolean =
+    sdkInt <= Build.VERSION_CODES.P &&
+        (device.startsWith("BRAVIA_ATV2") || device.startsWith("BRAVIA_ATV3_4K"))
+
 internal fun needsBraviaAtvHevcNoAdaptivePlaybackWorkaround(
     codecMimeType: String,
     sdkInt: Int = Build.VERSION.SDK_INT,
     device: String = Build.DEVICE,
 ): Boolean =
     codecMimeType == MimeTypes.VIDEO_H265 &&
-        sdkInt <= Build.VERSION_CODES.P &&
-        (device == "BRAVIA_ATV2" || device == "BRAVIA_ATV3_4K")
+        needsBraviaAtvHevcNoAdaptivePlaybackDevice(sdkInt = sdkInt, device = device)
 
+// Android 9 (API 28) and below lack MediaFormat.removeKey() (added in API 29), so on affected
+// devices we mirror Media3 1.8.1 MediaCodecVideoRenderer.getMediaFormat() while omitting
+// KEY_MAX_WIDTH and KEY_MAX_HEIGHT.
 @SuppressLint("InlinedApi")
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
-private fun buildHevcMediaFormatWithoutAdaptiveMaxSize(
+internal fun buildHevcMediaFormatWithoutAdaptiveMaxSize(
     format: Format,
     codecMimeType: String,
     maxInputSize: Int,
@@ -541,6 +556,12 @@ private fun buildHevcMediaFormatWithoutAdaptiveMaxSize(
     MediaFormatUtil.maybeSetFloat(mf, MediaFormat.KEY_FRAME_RATE, format.frameRate)
     MediaFormatUtil.maybeSetInteger(mf, MediaFormat.KEY_ROTATION, format.rotationDegrees)
     MediaFormatUtil.maybeSetColorInfo(mf, format.colorInfo)
+    if (format.sampleMimeType == MimeTypes.VIDEO_DOLBY_VISION) {
+        val codecProfileAndLevel = MediaCodecUtil.getCodecProfileAndLevel(format)
+        if (codecProfileAndLevel != null) {
+            MediaFormatUtil.maybeSetInteger(mf, MediaFormat.KEY_PROFILE, codecProfileAndLevel.first)
+        }
+    }
     MediaFormatUtil.maybeSetInteger(mf, MediaFormat.KEY_MAX_INPUT_SIZE, maxInputSize)
     if (Build.VERSION.SDK_INT >= 23) {
         mf.setInteger(MediaFormat.KEY_PRIORITY, 0)
