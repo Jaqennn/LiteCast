@@ -19,6 +19,8 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextMeasurer
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.LineBreak
@@ -54,23 +56,32 @@ internal fun LyricViewport(lines: List<LyricLine>, position: Long, brightness: F
             lineBreak = LineBreak.Heading, fontWeight = FontWeight.Bold, color = Color.White)
         val quiet = Tv.Title.copy(fontSize = quietSize, lineHeight = quietSize * 1.35f, color = Color.White.copy(alpha = .38f))
 
+        val activeText = lines.getOrNull(active)?.text.orEmpty()
+        val highlighted = remember(activeText, accent, textWidth, measurer) {
+            measurer.fitLyric(activeText, accent, textWidth, highlighted = true)
+        }
+
         LazyColumn(Modifier.fillMaxSize(), state = list, userScrollEnabled = false,
             contentPadding = PaddingValues(vertical = maxHeight / 2)) {
             itemsIndexed(lines) { index, cue ->
                 val current = index == active
+                val (text, style) = if (current) highlighted else remember(cue.text, quiet, textWidth, measurer) {
+                    measurer.fitLyric(cue.text, quiet, textWidth, highlighted = false)
+                }
                 Box(Modifier.fillMaxWidth().heightIn(min = minimum).padding(vertical = inset)
                     .semantics { selected = current }, contentAlignment = Alignment.CenterStart) {
-                    Text(cue.text, Modifier.fillMaxWidth(), style = if (current) accent else quiet, textAlign = TextAlign.Left)
+                    Text(text, Modifier.fillMaxWidth(), style = style, textAlign = TextAlign.Left)
                 }
             }
         }
 
         var previous by remember(lines) { mutableIntStateOf(-1) }
-        LaunchedEffect(lines, active, textWidth, maxHeight, density) {
+        LaunchedEffect(lines, active, highlighted, textWidth, maxHeight, density) {
             if (active < 0) {
                 list.scrollToItem(0)
             } else {
-                val height = measurer.measure(lines[active].text, style = accent,
+                val (text, style) = highlighted
+                val height = measurer.measure(text, style = style,
                     constraints = Constraints(maxWidth = textWidth)).size.height
                 val half = with(density) { maxOf(minimum.roundToPx(), height + 2 * inset.roundToPx()) / 2 }
                 withFrameNanos { }
@@ -83,4 +94,19 @@ internal fun LyricViewport(lines: List<LyricLine>, position: Long, brightness: F
             previous = active
         }
     }
+}
+
+private fun TextMeasurer.fitLyric(
+    text: String, style: TextStyle, width: Int, highlighted: Boolean,
+): Pair<String, TextStyle> {
+    // Keep a bound on single-line measurement for malformed LRC documents.
+    if (text.length > 512 || text.none { it in '\u3400'..'\u9fff' }) return text to style
+    val original = measure(text, style, softWrap = false)
+    if (original.size.width <= width) return text to style
+
+    val size = if (highlighted) style.fontSize * .92f else style.fontSize
+    val multiline = style.copy(fontSize = size, lineHeight = size * 1.48f, lineBreak = LineBreak.Heading)
+    val layout = if (highlighted) measure(text, multiline, softWrap = false) else original
+    val balanced = balanceLyric(text, width) { layout.getHorizontalPosition(it, usePrimaryDirection = true) }
+    return balanced to multiline
 }

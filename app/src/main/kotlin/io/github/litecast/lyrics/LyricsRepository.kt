@@ -20,7 +20,7 @@ internal class LyricsRepository private constructor(context: Context) {
     private val cache = LyricsCache(File(context.cacheDir, "lyrics-v1"))
     private val agent = "LiteCast/${LiteCast.versionName(context)} (https://github.com/Jaqennn/LiteCast)"
 
-    suspend fun lookup(track: TrackQuery, enabled: () -> Boolean): List<LyricLine> =
+    suspend fun lookup(track: TrackQuery, simplify: Boolean, enabled: () -> Boolean): List<LyricLine> =
         suspendCancellableCoroutine { result ->
             val connection = AtomicReference<HttpURLConnection?>()
             fun checkActive() {
@@ -36,7 +36,7 @@ internal class LyricsRepository private constructor(context: Context) {
                 val lines = runCatching {
                     checkActive()
                     val cached = cache.read(track.cacheKey)
-                    if (cached != null) return@runCatching cached.lines
+                    if (cached != null) return@runCatching cached.linesFor(simplify)
                     val document = LyricsSources { url ->
                         checkActive()
                         val http = URL(url).openConnection() as HttpURLConnection
@@ -70,7 +70,7 @@ internal class LyricsRepository private constructor(context: Context) {
                     }.find(track)
                     checkActive()
                     cache.write(track.cacheKey, document)
-                    document.lines
+                    document.linesFor(simplify)
                 }.getOrDefault(emptyList())
                 if (result.isActive) result.resume(lines)
             }

@@ -28,6 +28,12 @@ modifications. Ported files from puppy-store-cast carry a header naming their or
 | [FFmpeg](https://ffmpeg.org) | 8.1.2 (`38b8833`), only `libavcodec` with the AAC and ALAC decoders, no GPL parts enabled | LGPL-2.1-or-later |
 | [libplist](https://github.com/libimobiledevice/libplist) | `f41b1ea` | LGPL-2.1-or-later |
 
+## Lyrics data
+
+[OpenCC 1.1.9](https://github.com/BYVoid/OpenCC/tree/ver.1.1.9/data/dictionary)
+([Apache-2.0](app/src/main/assets/licenses/OpenCC.txt)). LiteCast extracts first-choice BMP
+mappings from TSCharacters, selects phrase exceptions from TSPhrases and adds lyric-specific rules.
+
 ## Libraries (from Maven)
 
 | Library | License |

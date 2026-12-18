@@ -8,6 +8,18 @@ import java.util.concurrent.CancellationException
 import kotlin.math.roundToLong
 
 internal class LyricsDocument private constructor(val lrc: String, val lines: List<LyricLine>) {
+    // Only simplify a selected document, on the lookup worker. Keep the original LRC for
+    // disk cache and other locales, and reuse a single conversion across repeated timestamps.
+    private val simplified by lazy {
+        val converted = HashMap<String, String>()
+        lines.map { line ->
+            val text = converted.getOrPut(line.text) { LyricSimplifier.convert(line.text) }
+            if (text == line.text) line else line.copy(text = text)
+        }
+    }
+
+    fun linesFor(simplify: Boolean): List<LyricLine> = if (simplify) simplified else lines
+
     companion object {
         val Empty = LyricsDocument("", emptyList())
 

@@ -5,6 +5,7 @@ import android.content.SharedPreferences
 import android.graphics.Bitmap
 import android.text.format.DateFormat
 import androidx.core.graphics.scale
+import androidx.core.os.ConfigurationCompat
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
@@ -26,6 +27,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.ProgressBarRangeInfo
@@ -51,9 +53,11 @@ import io.github.litecast.lyrics.LyricsController
 import io.github.litecast.lyrics.LyricsRepository
 import io.github.litecast.lyrics.ONLINE_LYRICS_PREF
 import io.github.litecast.lyrics.TrackQuery
+import io.github.litecast.lyrics.prefersSimplifiedLyrics
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
+import java.util.Locale
 
 @Composable
 internal fun AirPlayMusic(svc: AirPlayService, onBack: () -> Unit) {
@@ -110,10 +114,14 @@ private fun MusicWithLyrics(track: TrackInfo, position: Long, duration: Long, pl
     val context = LocalContext.current
     val prefs = remember(context) { context.getSharedPreferences(Prefs.NAME, Context.MODE_PRIVATE) }
     val scope = rememberCoroutineScope()
-    val controller = remember(prefs, scope) {
+    val configuration = LocalConfiguration.current
+    val simplify = remember(configuration) {
+        prefersSimplifiedLyrics(ConfigurationCompat.getLocales(configuration)[0] ?: Locale.getDefault())
+    }
+    val controller = remember(prefs, scope, simplify) {
         val enabled = { prefs.getBoolean(ONLINE_LYRICS_PREF, true) }
         val repository = LyricsRepository.get(context)
-        LyricsController(scope, enabled) { query -> repository.lookup(query, enabled) }
+        LyricsController(scope, enabled) { query -> repository.lookup(query, simplify, enabled) }
     }
     val query = remember(track.title, track.artist, track.album, duration, creditsReady) {
         if (creditsReady) TrackQuery.from(track.title, track.artist, track.album, duration) else null
@@ -129,7 +137,7 @@ private fun MusicWithLyrics(track: TrackInfo, position: Long, duration: Long, pl
             controller.select(null)
         }
     }
-    val result by controller.result.collectAsState()
+    val result by key(controller) { controller.result.collectAsState() }
     val lines = result?.takeIf { it.track == query }?.lines.orEmpty()
     MusicContent(track, position, duration, playing, source, dlna, lines, onBack)
 }
