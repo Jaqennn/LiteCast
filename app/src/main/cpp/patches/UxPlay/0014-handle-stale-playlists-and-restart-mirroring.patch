@@ -10,7 +10,7 @@ index 2f5f9e7..c4d099e 100644
 +    if (send_len != requestlen) {
 +        int sock_err = send_len < 0 ? SOCKET_GET_ERROR() : EIO;
 diff --git a/lib/http_handlers.h b/lib/http_handlers.h
-index 7904b8e..310477d 100644
+index 7904b8e..6df14c0 100644
 --- a/lib/http_handlers.h
 +++ b/lib/http_handlers.h
 @@ -24,5 +24 @@ static void
@@ -75,13 +75,14 @@ index 7904b8e..310477d 100644
 +            }
 @@ -709,0 +726 @@ http_handler_action(raop_conn_t *conn, http_request_t *request, http_response_t
 +            raop->initial_request = 0;
-@@ -751,0 +769,24 @@ static char *_plist_dup_string(plist_t dict, const char *key) {
+@@ -751,0 +769,25 @@ static char *_plist_dup_string(plist_t dict, const char *key) {
 +/* Keep the direct /play response until the sender can read a real timeline.
-+ * Peek only on identified channels: neither accepts on the listener nor
-+ * concurrent /playback-info polling are playback controls. */
++ * Yield the sole HTTP worker to new connections and session changes,
++ * without interrupting this wait for concurrent /playback-info polls. */
 +static bool play_control_pending(void *opaque) {
 +    raop_conn_t *owner = opaque;
 +    httpd_t *httpd = owner->raop->httpd;
++    if (httpd_session_pending(httpd)) return true;
 +    for (int i = 1; ; i++) {
 +        raop_conn_t *peer = httpd_get_connection_by_type(httpd, CONNECTION_TYPE_AIRPLAY, i);
 +        if (!peer) return false;
@@ -100,57 +101,65 @@ index 7904b8e..310477d 100644
 +    }
 +}
 +
-@@ -943 +984 @@ http_handler_play(raop_conn_t *conn, http_request_t *request, http_response_t *r
+@@ -943 +985 @@ http_handler_play(raop_conn_t *conn, http_request_t *request, http_response_t *r
 -        raop->current_video = -1;
 +        clear_current_video(raop);
-@@ -998,2 +1039 @@ http_handler_play(raop_conn_t *conn, http_request_t *request, http_response_t *r
+@@ -998,2 +1040 @@ http_handler_play(raop_conn_t *conn, http_request_t *request, http_response_t *r
 -        raop->initial_request = ++raop->fcup_seq;
 -        fcup_request((void *) conn, playback_location, apple_session_id, raop->initial_request);
 +        fetch_initial_playlist(conn, response, playback_location, apple_session_id);
-@@ -1007 +1047 @@ http_handler_play(raop_conn_t *conn, http_request_t *request, http_response_t *r
+@@ -1007 +1048 @@ http_handler_play(raop_conn_t *conn, http_request_t *request, http_response_t *r
 -        raop->callbacks.on_video_wait_ready(raop->callbacks.cls, raop->play_id, httpd_has_input, raop->httpd);
 +        raop->callbacks.on_video_wait_ready(raop->callbacks.cls, raop->play_id, play_control_pending, conn);
-@@ -1028,3 +1067,0 @@ http_handler_play(raop_conn_t *conn, http_request_t *request, http_response_t *r
+@@ -1028,3 +1068,0 @@ http_handler_play(raop_conn_t *conn, http_request_t *request, http_response_t *r
 -        if (raop->current_video == id) {
 -            raop->current_video = -1;
 -        }
-@@ -1048 +1085,2 @@ http_handler_hls(raop_conn_t *conn,  http_request_t *request, http_response_t *r
+@@ -1048 +1086,2 @@ http_handler_hls(raop_conn_t *conn,  http_request_t *request, http_response_t *r
 -    if (raop->current_video == -1) {
 +    airplay_video_t *airplay_video = hls_get_current_video(raop);
 +    if (!airplay_video) {
-@@ -1066,2 +1103,0 @@ http_handler_hls(raop_conn_t *conn,  http_request_t *request, http_response_t *r
+@@ -1066,2 +1104,0 @@ http_handler_hls(raop_conn_t *conn,  http_request_t *request, http_response_t *r
 -    airplay_video_t *airplay_video = (airplay_video_t *) hls_get_current_video(raop);
 -    assert(airplay_video);
 diff --git a/lib/httpd.c b/lib/httpd.c
-index fcb7f4c..a864a36 100644
+index fcb7f4c..6b4dd63 100644
 --- a/lib/httpd.c
 +++ b/lib/httpd.c
-@@ -22 +21,0 @@
--#include <poll.h>
-@@ -156,17 +154,0 @@ httpd_get_connection_by_type (httpd_t *httpd, connection_type_t type, int instan
--/* Called only by the httpd worker while holding a direct /play response. */
+@@ -157,3 +157,2 @@ httpd_get_connection_by_type (httpd_t *httpd, connection_type_t type, int instan
 -bool httpd_has_input(void *server) {
 -    httpd_t *httpd = server;
 -    struct pollfd fds[MAX_CONNECTIONS + 2] = {
--        { httpd->server_fd4, POLLIN, 0 }, { httpd->server_fd6, POLLIN, 0 }
--    };
++bool httpd_session_pending(httpd_t *httpd) {
++    struct pollfd listeners[] = {
+@@ -162 +161,5 @@ bool httpd_has_input(void *server) {
 -    int n = 2;
--    for (int i = 0; i < httpd->max_connections; i++) {
--        http_connection_t *conn = &httpd->connections[i];
++    if (poll(listeners, 2, 0) > 0 && ((listeners[0].revents | listeners[1].revents) & POLLIN))
++        return true;
++
++    /* Also check accepted sockets awaiting their first RTSP request. Leave
++     * feedback, playback-info and all bytes for the normal httpd parser. */
+@@ -165,4 +168,6 @@ bool httpd_has_input(void *server) {
 -        /* Routine RAOP feedback and playlist traffic should not end a Mac's
 -         * timeline wait. AirPlay commands, disconnects and new senders can. */
 -        if (conn->connected && (conn->type == CONNECTION_TYPE_AIRPLAY || conn->type == CONNECTION_TYPE_UNKNOWN))
 -            fds[n++] = (struct pollfd){ conn->socket_fd, POLLIN, 0 };
--    }
++        if (!conn->connected || conn->pending_remove ||
++            (conn->type != CONNECTION_TYPE_RAOP && conn->type != CONNECTION_TYPE_UNKNOWN)) continue;
++        char method[9];
++        ssize_t n = recv(conn->socket_fd, method, sizeof(method), MSG_PEEK | MSG_DONTWAIT);
++        if ((n >= 6 && !memcmp(method, "SETUP ", 6)) ||
++            (n >= 9 && !memcmp(method, "TEARDOWN ", 9))) return true;
+@@ -170 +175 @@ bool httpd_has_input(void *server) {
 -    return poll(fds, n, 0) > 0;
--}
--
++    return false;
 diff --git a/lib/httpd.h b/lib/httpd.h
-index 054b644..72cc137 100644
+index 054b644..37fca50 100644
 --- a/lib/httpd.h
 +++ b/lib/httpd.h
-@@ -40 +39,0 @@ typedef struct httpd_callbacks_s httpd_callbacks_t;
+@@ -40 +40 @@ typedef struct httpd_callbacks_s httpd_callbacks_t;
 -bool httpd_has_input(void *server);
++bool httpd_session_pending(httpd_t *httpd);
 diff --git a/lib/raop.c b/lib/raop.c
 index cbdd582..e45b352 100644
 --- a/lib/raop.c

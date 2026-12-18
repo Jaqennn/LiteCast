@@ -187,6 +187,8 @@ open class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener
     private val _mdnsRetryRunnable = Runnable { _retryAirPlayMdns() }
 
     private val _connectionCount = MutableStateFlow(0)
+    private val _connectionSeq = AtomicLong()
+    private var _cancelledScreenThrough = -1L
     val connectionCount = _connectionCount.asStateFlow()
 
     private val _videoAspect = MutableStateFlow(16f / 9f)
@@ -270,7 +272,11 @@ open class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener
     val mirrorSessionId = _mirrorSessionId.asStateFlow()
     @Volatile private var _mirrorSessionActive = false
     @Volatile private var _mirrorGateOpened = false
-    private data class AudioSetup(val id: Long, val ct: Int, val spf: Int, val usingScreen: Boolean)
+    private class AudioSetup(val id: Long, val ct: Int, val spf: Int, val usingScreen: Boolean) {
+        // Main thread only. Never reuse a previous stream's title or duration for takeover.
+        var receivedPayload = false
+        var identifiedTrack = false
+    }
     @Volatile private var _pendingMirrorAudio: AudioSetup? = null
     private var _playerOwner: Any? = null
     private var _playerResumed = false
@@ -600,6 +606,12 @@ open class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener
         val hadMirror = _mirroringActive.value || _mirrorSessionActive || currentSid != 0L
         if (!hadVideo && !hadMirror && !preparingVisualSession()) return
 
+        if (_preparation.value == Preparation.SCREEN && _announcedPlayId <= _handledVisualId) {
+            // Disconnect before returning to the launcher. The HTTP worker removes sockets
+            // on its next pass, so also retire SETUP callbacks already in flight.
+            _cancelledScreenThrough = _connectionSeq.get()
+            disconnectClients()
+        }
         if (preparingVisualSession()) {
             _pendingMirrorAudio = null
             _videoPollSuppressed = true
@@ -1750,7 +1762,9 @@ open class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener
     }
 
     override fun onAudioFormat(ct: Int, spf: Int, usingScreen: Boolean, audioId: Long) {
+        val connection = _connectionSeq.get()
         _postSender(startsAudio = usingScreen) {
+            if (connection <= _cancelledScreenThrough) return@_postSender
             clearPin()
             val sid = _activeMirrorSessionId.get()
             logAirPlayEvent("audio.format ct=$ct spf=$spf usingScreen=$usingScreen sid=$sid playId=$_playId")
@@ -1767,7 +1781,7 @@ open class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener
                     }
                 }
             } else if (_playId != 0L || _videoPlaybackActive.value) {
-                // Wait for actual audio data or a mirror listener before taking over.
+                // Keep the format for a later mirror or confirmed music stream.
                 return@_postSender
             } else if (usingScreen || _preparation.value == Preparation.SCREEN) {
                 if (_preparation.value != Preparation.SCREEN) {
@@ -1785,18 +1799,40 @@ open class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener
     override fun onAudioDataStarted(audioId: Long) {
         _postSender(startsAudio = true) {
             val setup = _pendingMirrorAudio ?: return@_postSender
-            if (setup.id != audioId || setup.usingScreen || _mirrorSessionActive ||
-                _connectionCount.value == 0 || _mirrorSessionSeq.get() > _handledVisualId) return@_postSender
-            // A new non-screen stream can also supersede an unfinished screen handshake.
-            if (_preparation.value == Preparation.SCREEN) _clearPreparation()
-            // Finish Exo (including DLNA) on main before the hardware worker opens Oboe.
-            if (_videoPlaybackActive.value || _playId != 0L) {
-                _endVideoPlayback("Replaced by AirPlay audio", sync = true)
-            }
-            if (!_audioOnly.value) _startStandaloneAudio(setup)
-            _hasAudioData.value = true
-            logAirPlayEvent("audio.input.first ct=${setup.ct}")
+            if (setup.id != audioId) return@_postSender
+            setup.receivedPayload = true
+            _acceptStandaloneAudio(setup)
         }
+    }
+
+    private fun _airPlayVideoOwnsPlayer() = _playId != 0L ||
+        (_videoPlaybackActive.value && _videoSource.value == VideoSource.AIRPLAY)
+
+    private fun _identifyAudioTrack() {
+        if (!_airPlayVideoOwnsPlayer()) return
+        val setup = _pendingMirrorAudio ?: return
+        setup.identifiedTrack = true
+        // Native reports just the first payload. Metadata can arrive on either side of it.
+        if (setup.receivedPayload) _acceptStandaloneAudio(setup)
+    }
+
+    private fun _acceptStandaloneAudio(setup: AudioSetup) {
+        if (setup.usingScreen || _mirrorSessionActive || _connectionCount.value == 0 ||
+            _mirrorSessionSeq.get() > _handledVisualId) return
+        // iOS can send real ALAC packets on a companion stream during URL playback.
+        // DLNA has no such companion, so a live radio stream can still take it over.
+        if (_airPlayVideoOwnsPlayer() && !setup.identifiedTrack) {
+            logAirPlayEvent("audio.companion playId=$_playId ct=${setup.ct}")
+            return
+        }
+        if (_preparation.value == Preparation.SCREEN) _clearPreparation()
+        // Finish Exo on main before the hardware worker opens Oboe.
+        if (_videoPlaybackActive.value || _playId != 0L) {
+            _endVideoPlayback("Replaced by AirPlay audio", sync = true)
+        }
+        if (!_audioOnly.value) _startStandaloneAudio(setup)
+        _hasAudioData.value = true
+        logAirPlayEvent("audio.input.first ct=${setup.ct}")
     }
 
     private fun _startStandaloneAudio(setup: AudioSetup) {
@@ -1926,6 +1962,7 @@ open class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener
     }
 
     override fun onConnectionInit() {
+        _connectionSeq.incrementAndGet()
         val count = _connectionCount.updateAndGet { it + 1 }
         log("Sender connected ($count)")
         // LiteCast: senders probe /info when the AirPlay list opens; only real sessions pop the UI
@@ -2008,6 +2045,7 @@ open class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener
             val info = TrackInfo.fromDmap(map, _trackInfo.value.coverArt)
             _trackInfo.value = info
             if (info.durationMs > 0) _durationMs.value = info.durationMs
+            if (info.title.isNotBlank() || info.durationMs > 0) _identifyAudioTrack()
             _updateMediaMetadata()
             _refreshDacpPlayer()
             log("Track metadata received")
@@ -2033,6 +2071,7 @@ open class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener
         _postSender {
             _positionMs.value = posMs
             _durationMs.value = durMs
+            _identifyAudioTrack()
             _progressBaseMs = posMs
             _progressBaseTime = SystemClock.elapsedRealtime()
             _playing.value = true
@@ -2065,8 +2104,9 @@ open class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener
         // Listener failures are followed immediately by a native disconnect. Keep the
         // failure card across that disconnect, but never a receiver restart or newer cast.
         val server = _serverEpoch
+        val connection = _connectionSeq.get()
         _mainHandler.post {
-            if (server != _serverEpoch) return@post
+            if (server != _serverEpoch || connection <= _cancelledScreenThrough) return@post
             if (runId < _mirrorSessionSeq.get() || runId <= _announcedPlayId) return@post
             if (reason == 1 || reason == 2) {
                 // Socket/thread creation failed before the listener ever became active.
@@ -2093,11 +2133,13 @@ open class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener
         // The HTTP worker announces listeners in order. Buffer the first SPS/IDR immediately,
         // but serialize ownership changes with timeout, disconnect, /play and DLNA on main.
         if (runId <= _mirrorSessionSeq.get() || runId <= _announcedPlayId) return
+        val connection = _connectionSeq.get()
         _mirrorSessionSeq.set(runId)
         videoRenderer.armSessionGate(runId)
         _postSender {
             if (runId != _mirrorSessionSeq.get()) return@_postSender
-            if (runId <= _announcedPlayId) {
+            if (runId <= _announcedPlayId || connection <= _cancelledScreenThrough) {
+                _handledVisualId = maxOf(_handledVisualId, runId)
                 videoRenderer.beginTeardown(runId)
                 _hardwareExecutor.execute { videoRenderer.stopSession(runId) }
                 return@_postSender
@@ -2281,7 +2323,7 @@ open class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener
     // ---------------------------------------------------------------- LiteCast: DLNA + TV controls
 
     /** Ends mirroring/audio sessions from the TV side (remote's Back key). */
-    fun disconnectClients() {
+    open fun disconnectClients() {
         if (nativeHandle != 0L) NativeBridge.nativeDisconnectClients(nativeHandle)
     }
 

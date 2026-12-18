@@ -108,6 +108,25 @@ static void check_hls(raop_t *r, raop_conn_t *sender, http_connection_t *reverse
     plist_free(remove);
 }
 
+/* Exercise each listener slot with loopback TCP, even on hosts without IPv6. */
+static void check_listener(raop_conn_t *sender, int *slot) {
+    unsigned short port = 0;
+    *slot = netutils_init_socket(&port, 0, 0);
+    assert(*slot >= 0 && listen(*slot, 1) == 0);
+    assert(!play_control_pending(sender));
+    int client = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in addr = {.sin_family = AF_INET, .sin_port = htons(port),
+                               .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    assert(!connect(client, (struct sockaddr *)&addr, sizeof(addr)));
+    assert(play_control_pending(sender));
+    int accepted = accept(*slot, NULL, NULL);
+    assert(accepted >= 0 && !play_control_pending(sender));
+    close(accepted);
+    close(client);
+    close(*slot);
+    *slot = -1;
+}
+
 static void check_control(raop_conn_t *sender, http_connection_t *channels) {
     int owner[2], other[2];
     assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, owner));
@@ -121,12 +140,30 @@ static void check_control(raop_conn_t *sender, http_connection_t *channels) {
     const char halt[] = "POST /stop HTTP/1.1\r\n\r\n";
     char data[64];
     assert(send(other[1], poll, sizeof(poll), 0) == sizeof(poll));
-    sender->raop->httpd->server_fd4 = other[0]; /* listener also readable */
     plist_t play = plist_new_dict();
     plist_dict_set_item(play, "Content-Location", plist_new_string("https://localhost/test.mov"));
     post(sender, "/play", play, 200);
     assert(held == 1);
     plist_free(play);
+    /* A concurrent GET stays queued while the sole HTTP worker yields to
+     * a new connection or an actual RTSP transition, but not feedback. */
+    check_listener(sender, &sender->raop->httpd->server_fd4);
+    check_listener(sender, &sender->raop->httpd->server_fd6);
+    int rtsp[2];
+    assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, rtsp));
+    channels[2] = (http_connection_t){.connected = 1, .type = CONNECTION_TYPE_RAOP, .socket_fd = rtsp[0]};
+    const char *requests[] = {"POST /feedback RTSP/1.0\r\n\r\n", "SETUP rtsp://tv RTSP/1.0\r\n\r\n",
+                              "TEARDOWN rtsp://tv RTSP/1.0\r\n\r\n"};
+    for (int i = 0; i < 3; i++) {
+        size_t len = strlen(requests[i]);
+        assert(send(rtsp[1], requests[i], len, 0) == (ssize_t)len);
+        assert(play_control_pending(sender) == (i != 0));
+        assert(recv(rtsp[0], data, sizeof(data), 0) == (ssize_t)len && !memcmp(data, requests[i], len));
+        assert(!play_control_pending(sender));
+    }
+    channels[2].connected = 0;
+    close(rtsp[0]);
+    close(rtsp[1]);
     assert(recv(other[0], data, sizeof(data), 0) == sizeof(poll));
     assert(send(other[1], halt, sizeof(halt), 0) == sizeof(halt));
     peer.client_session_id = "B";
@@ -201,8 +238,8 @@ static void check_mirror(logger_t *logger) {
 int main(void) {
     logger_t *logger = logger_init();
     logger_set_level(logger, -1);
-    http_connection_t channels[2] = {0};
-    httpd_t httpd = {.logger = logger, .max_connections = 2, .connections = channels,
+    http_connection_t channels[3] = {0};
+    httpd_t httpd = {.logger = logger, .max_connections = 3, .connections = channels,
                      .server_fd4 = -1, .server_fd6 = -1};
     raop_t r = {.logger = logger, .httpd = &httpd, .current_video = -1, .port = 7000};
     r.callbacks.on_video_prepare = prepare;

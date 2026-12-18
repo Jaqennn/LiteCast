@@ -539,17 +539,77 @@ class PlayerSessionLifecycleTest {
     }
 
     @Test
-    fun urlYieldsToRealStandaloneAudioWithoutStopButNotToSilentOrRetiredSetup() = withSender {
+    fun companionAlacPayloadCannotInterruptPlayingAirPlayUrl() = withSender {
+        withQueuedVideo {
+            onVideoPlay("http://localhost/movie", 0f, 32)
+            main.idle()
+            val sequence = videoPlaySeq.value
+            airPlayVideoPlayer.onVideoSize!!.invoke(1920, 1080, 16f / 9)
+            val playing = PlaybackSnapshot(0f, 120f, 1f, true, true, playerReady = true)
+            airPlayVideoPlayer.onPlaybackInfo!!.invoke(playing)
+            main.idleFor(11, TimeUnit.SECONDS)
+            airPlayVideoPlayer.onPlaybackInfo!!.invoke(playing.copy(position = 11f))
+            onAudioFormat(2, 352, usingScreen = false, audioId = 33)
+            onAudioDataStarted(33)
+            onMetadata("minm".toByteArray() + byteArrayOf(0, 0, 0, 1, 32)) // whitespace
+            onProgress(0, 0, 0)
+            main.idle()
+            assertEquals(CastMode.VIDEO, currentCastMode())
+            assertFalse(audioOnly.value)
+            assertEquals(sequence, videoPlaySeq.value)
+            assertEquals(1920 to 1080, videoPlaybackSize.value)
+            assertEquals(11_000L, videoPlaybackInfo.value.positionMs)
+            assertTrue(videoPlaybackInfo.value.playing)
+            onAudioTeardown()
+            main.idle()
+            assertTrue(videoPlaybackActive.value)
+            onVideoStop(32)
+            main.idle()
+            assertTrue(canFinishIdle())
+        }
+        assertEquals("", audioRenderer.codecLabel)
+    }
+
+    @Test
+    fun hlsAndUrlIgnoreCompanionUntilTheSameSetupHasTrackInformation() = withSender {
+        withQueuedVideo {
+            onVideoPreparing(78)
+            onAudioFormat(2, 352, false, audioId = 79)
+            onAudioDataStarted(79)
+            main.idle()
+            assertEquals(Preparation.HLS, preparation.value)
+            onVideoPlay("http://localhost/movie", 0f, 78)
+            main.idle()
+            assertTrue(videoPlaybackActive.value)
+            // No second first-packet callback will come when the title arrives late.
+            onMetadata("minm".toByteArray() + byteArrayOf(0, 0, 0, 4) + "Song".toByteArray())
+            main.idle()
+            assertEquals(CastMode.MUSIC, currentCastMode())
+            assertEquals("Song", trackInfo.value.title)
+            assertFalse(videoPlaybackActive.value)
+        }
+    }
+
+    @Test
+    fun urlYieldsOnlyToMatchingAudioWithFreshMetadataAndPayload() = withSender {
         withQueuedVideo {
             onVideoPlay("http://localhost/movie", 0f, 81)
             main.idle()
             onAudioFormat(2, 352, false, audioId = 82)
+            onProgress(0, 0, 88200)
             onAudioFormat(4, 1024, false, audioId = 83)
             onAudioDataStarted(82)
             main.idle()
             assertEquals(CastMode.VIDEO, currentCastMode())
             assertFalse(audioOnly.value)
             onAudioDataStarted(83)
+            main.idle()
+            assertEquals(CastMode.VIDEO, currentCastMode()) // setup 82's duration is stale
+            onAudioFormat(4, 1024, false, audioId = 84)
+            onProgress(0, 0, 132300)
+            main.idle()
+            assertEquals(CastMode.VIDEO, currentCastMode())
+            onAudioDataStarted(84)
             main.idle()
             assertFalse(videoPlaybackActive.value)
             assertEquals(CastMode.MUSIC, currentCastMode())
@@ -558,7 +618,10 @@ class PlayerSessionLifecycleTest {
         }
         assertEquals("AAC-LC", audioRenderer.codecLabel)
         onAudioTeardown()
-        onAudioDataStarted(83)
+        onAudioDataStarted(84)
+        main.idle()
+        assertFalse(playing.value)
+        onConnectionDestroy()
         main.idle()
         assertTrue(canFinishIdle())
     }
@@ -685,6 +748,68 @@ class PlayerSessionLifecycleTest {
         assertEquals(Preparation.NONE, preparation.value)
         assertNull(ReflectionHelpers.getField<Runnable?>(this, "_prepareTimeout"))
         assertTrue(canFinishIdle())
+    }
+
+    class DisconnectTrackingService : AirPlayService() {
+        var disconnects = 0
+        override fun disconnectClients() { disconnects++ }
+    }
+
+    @Test
+    fun cancelledScreenDisconnectsImmediatelyAndRejectsQueuedAndLateSetupsUntilReconnect() {
+        val controller = Robolectric.buildService(DisconnectTrackingService::class.java).create()
+        try {
+            controller.get().apply {
+                onConnectionInit()
+                onAudioFormat(8, 480, true, audioId = 110)
+                main.idle()
+                val app = shadowOf(RuntimeEnvironment.getApplication())
+                assertEquals(PlayerActivity::class.java.name, app.nextStartedActivity.component?.className)
+                onMirrorRunning(true, 111) // announced before TV exit, still queued on main
+                releaseVisualSessionSync(reason = "user_leave")
+                assertEquals(1, disconnects)
+                main.idle()
+                assertTrue(canFinishIdle())
+                onAudioFormat(8, 480, true, audioId = 112)
+                onMirrorRunning(true, 113)
+                onMirrorError(114, 1)
+                main.idleFor(20, TimeUnit.SECONDS)
+                assertTrue(canFinishIdle())
+                assertEquals(0L, mirrorSessionId.value)
+                assertNull(app.nextStartedActivity)
+
+                onConnectionDestroy()
+                onConnectionInit()
+                onMirrorRunning(true, 115)
+                main.idle()
+                assertEquals(115L, mirrorSessionId.value)
+                assertEquals(CastMode.MIRROR, currentCastMode())
+            }
+        } finally {
+            controller.destroy()
+        }
+    }
+
+    @Test
+    fun cancellingScreenDoesNotDisconnectANewerAnnouncedUrlOrHlsPreparation() {
+        val controller = Robolectric.buildService(DisconnectTrackingService::class.java).create()
+        try {
+            controller.get().apply {
+                onConnectionInit()
+                onAudioFormat(8, 480, true, audioId = 120)
+                main.idle()
+                onVideoPreparing(121)
+                releaseVisualSessionSync(reason = "user_leave")
+                assertEquals(0, disconnects)
+                main.idle()
+                assertEquals(Preparation.HLS, preparation.value)
+                releaseVisualSessionSync(reason = "user_leave")
+                assertEquals(0, disconnects)
+                assertTrue(canFinishIdle())
+            }
+        } finally {
+            controller.destroy()
+        }
     }
 
     @Test
