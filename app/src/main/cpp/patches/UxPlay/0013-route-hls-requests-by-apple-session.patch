@@ -1,0 +1,94 @@
+diff --git a/lib/fcup_request.h b/lib/fcup_request.h
+index bbb2e75..2f5f9e7 100644
+--- a/lib/fcup_request.h
++++ b/lib/fcup_request.h
+@@ -69,0 +70,16 @@ char *create_fcup_request(const char *url, int request_id, const char *client_se
++/* Both initial and refresh requests carry private media locations. Only
++ * send them on the newest reverse channel of this Apple session. */
++static int fcup_session_socket(httpd_t *httpd, const char *session_id) {
++    if (!session_id || !*session_id) return -1;
++    raop_conn_t *match = NULL;
++    for (int i = 1; ; i++) {
++        raop_conn_t *channel = httpd_get_connection_by_type(httpd, CONNECTION_TYPE_PTTH, i);
++        if (!channel) break;
++        if (channel->client_session_id && !strcmp(channel->client_session_id, session_id) &&
++            (!match || channel->reverse_seq > match->reverse_seq)) {
++            match = channel;
++        }
++    }
++    return match ? httpd_get_connection_socket(httpd, match) : -1;
++}
++
+@@ -77 +93,5 @@ int fcup_request(void *conn_opaque, const char *media_url, const char *client_se
+-    int socket_fd = httpd_get_connection_socket_by_type(raop->httpd, CONNECTION_TYPE_PTTH, 1);
++    int socket_fd = fcup_session_socket(raop->httpd, client_session_id);
++    if (socket_fd < 0) {
++        litecast_trace("video.reverse.unavailable");
++        return -1;
++    }
+diff --git a/lib/http_handlers.h b/lib/http_handlers.h
+index 4d69efc..7904b8e 100644
+--- a/lib/http_handlers.h
++++ b/lib/http_handlers.h
+@@ -435,5 +435,4 @@ http_handler_reverse(raop_conn_t *conn, http_request_t *request, http_response_t
+-    /* get http socket for send */
+-    int socket_fd = httpd_get_connection_socket (raop->httpd, (void *) conn);
+-    if (socket_fd < 0) {
+-        logger_log(raop->logger, LOGGER_ERR, "fcup_request failed to retrieve socket_fd from httpd");
+-        /* shut down connection? */
++    if (!conn->client_session_id || !*conn->client_session_id) {
++        http_response_init(response, "HTTP/1.1", 400, "Missing Session");
++        http_response_set_disconnect(response, 1);
++        return;
+@@ -441,18 +440,6 @@ http_handler_reverse(raop_conn_t *conn, http_request_t *request, http_response_t
+-    
+-    const char *purpose = http_request_get_header(request, "X-Apple-Purpose");
+-    const char *connection = http_request_get_header(request, "Connection");
+-    const char *upgrade = http_request_get_header(request, "Upgrade");
+-    logger_log(raop->logger, LOGGER_INFO, "client requested reverse connection: %s; purpose: %s  \"%s\"",
+-               connection, upgrade, purpose);
+-
+-    httpd_set_connection_type(raop->httpd, (void *) conn, CONNECTION_TYPE_PTTH);
+-    int type_PTTH = httpd_count_connection_type(raop->httpd, CONNECTION_TYPE_PTTH);
+-
+-    if (type_PTTH == 1) {
+-        logger_log(raop->logger, LOGGER_DEBUG, "will use socket %d for %s connections", socket_fd, purpose);
+-        http_response_init(response, "HTTP/1.1", 101, "Switching Protocols");
+-        http_response_add_header(response, "Connection", "Upgrade");
+-        http_response_add_header(response, "Upgrade", "PTTH/1.0");
+-    } else {
+-        logger_log(raop->logger, LOGGER_ERR, "multiple TPPH connections (%d) are forbidden", type_PTTH );
+-    }    
++    /* Connections for different senders may overlap during handoff. */
++    httpd_set_connection_type(raop->httpd, conn, CONNECTION_TYPE_PTTH);
++    conn->reverse_seq = ++raop->reverse_seq;
++    http_response_init(response, "HTTP/1.1", 101, "Switching Protocols");
++    http_response_add_header(response, "Connection", "Upgrade");
++    http_response_add_header(response, "Upgrade", "PTTH/1.0");
+@@ -481 +468 @@ http_handler_action(raop_conn_t *conn, http_request_t *request, http_response_t
+-    const char* session_id = http_request_get_header(request, "X-Apple-Session-ID");
++    const char *session_id = conn->client_session_id;
+@@ -796 +783 @@ http_handler_play(raop_conn_t *conn, http_request_t *request, http_response_t *r
+-    const char* apple_session_id = http_request_get_header(request, "X-Apple-Session-ID");
++    const char *apple_session_id = conn->client_session_id;
+diff --git a/lib/httpd.c b/lib/httpd.c
+index 6b77e20..fcb7f4c 100644
+--- a/lib/httpd.c
++++ b/lib/httpd.c
+@@ -142 +142 @@ httpd_get_connection_by_type (httpd_t *httpd, connection_type_t type, int instan
+-        if (!connection->connected) {
++        if (!connection->connected || connection->pending_remove) {
+diff --git a/lib/raop.c b/lib/raop.c
+index 120b987..cbdd582 100644
+--- a/lib/raop.c
++++ b/lib/raop.c
+@@ -92,0 +93 @@ struct raop_s {
++    uint64_t reverse_seq;
+@@ -124,0 +126 @@ struct raop_conn_s {
++    uint64_t reverse_seq;
+@@ -273 +275,4 @@ conn_request(void *ptr, http_request_t *request, http_response_t **response) {
+-    hls_request =  (host && !cseq && !client_session_id);
++    /* A reused AirPlay connection may omit the header on later requests.
++     * A fresh /reverse without a session is not a local HLS GET. */
++    if (!client_session_id) client_session_id = conn->client_session_id;
++    hls_request = host && !cseq && !client_session_id && strcmp(url, "/reverse");

@@ -80,6 +80,8 @@
     <string name="lc_track_unsupported">设备不支持</string>
 
     <string name="lc_error_link_expired">链接已失效或被拒绝，请在手机上重新投屏。</string>
+    <string name="lc_error_mirror_start">电视无法启动屏幕镜像，请断开投屏后重新连接。</string>
+    <string name="lc_error_video_timeout">未能及时收到视频画面，请断开投屏后重新连接。</string>
     <string name="lc_error_decode">这台电视无法解码这个视频。</string>
     <string name="lc_error_unplayable">这个视频无法在这里播放。</string>
     <string name="lc_error_network">网络连接中断了。</string>

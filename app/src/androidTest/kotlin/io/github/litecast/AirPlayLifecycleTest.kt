@@ -69,27 +69,70 @@ class AirPlayLifecycleTest {
     // Use concrete callbacks, as the service does. ART CheckJNI handles dynamic
     // proxy method IDs differently across releases; proxies obscure this native test.
     private class Callbacks : RaopCallbackHandler, LogListener {
-        override fun onVideoData(data: ByteArray, ntpTimeNs: Long, isH265: Boolean) {}
+        override fun onVideoData(data: ByteArray, ntpTimeNs: Long, isH265: Boolean, runId: Long) {}
         override fun onAudioFormat(ct: Int, spf: Int, usingScreen: Boolean) {}
-        override fun onVideoSize(srcW: Float, srcH: Float, w: Float, h: Float) {}
+        override fun onVideoSize(srcW: Float, srcH: Float, w: Float, h: Float, runId: Long) {}
         override fun onClientVolume(db: Float) {}
         override fun onClientVolumeQuery(): Float = -20f
         override fun onAudioTeardown() {}
         override fun onConnectionInit() {}
         override fun onConnectionDestroy() {}
+        override fun onSenderReplaced() {}
         override fun onConnectionReset(reason: Int) {}
         override fun onDisplayPin(pin: String) {}
         override fun onMetadata(data: ByteArray) {}
         override fun onCoverArt(data: ByteArray) {}
         override fun onProgress(start: Long, curr: Long, end: Long) {}
         override fun onDacpId(dacpId: String, activeRemote: String) {}
-        override fun onMirrorRunning(running: Boolean) {}
-        override fun onVideoPlay(location: String, startPositionSeconds: Float) {}
+        override fun onMirrorRunning(running: Boolean, runId: Long) {}
+        override fun onMirrorError(runId: Long, reason: Int) {}
+        override fun onVideoPreparing(playId: Long) {}
+        @Volatile var play: ((Long) -> Unit)? = null
+        override fun onVideoPlay(location: String, startPositionSeconds: Float, playId: Long) {
+            play?.invoke(playId)
+        }
         override fun onVideoScrub(positionSeconds: Float) {}
         override fun onVideoRate(rate: Float) {}
-        override fun onVideoStop() {}
+        override fun onVideoStop(playId: Long) {}
         override fun onVideoSessionPoll() {}
         override fun onLog(msg: String) {}
+    }
+
+    @Test fun directPlayReturnsWhenFailurePrecedesNativeWait() {
+        NativeBridge.ensureLoaded()
+        val trace = File(context.filesDir, "airplay-wait-test.txt")
+        trace.delete()
+        NativeBridge.nativeSetDiagnosticPath(trace.absolutePath)
+        val callbacks = Callbacks()
+        val handle = NativeBridge.nativeInit(callbacks, byteArrayOf(2, 1, 2, 3, 4, 5),
+            "Playback wait test", File(context.filesDir, "lifecycle-test.key").absolutePath, false, false)
+        assertTrue(handle != 0L)
+        try {
+            callbacks.play = { id ->
+                // Simulate failure during initialization, before /play starts its condition wait.
+                NativeBridge.nativeUpdatePlaybackInfo(handle, 0f, -1f, 0f, false, id)
+                NativeBridge.nativeUpdatePlaybackInfo(handle, 0f, 90f, 1f, true, id)
+            }
+            NativeBridge.nativeSetHlsEnabled(handle, true)
+            val port = NativeBridge.nativeStart(handle, 0)
+            assertTrue(port > 0)
+            Socket("127.0.0.1", port).use { socket ->
+                socket.soTimeout = 5000
+                val body = "Content-Location: http://localhost/movie.mov?token=private-test\r\nStart-Position: 0\r\n"
+                val request = "POST /play HTTP/1.1\r\nX-Apple-Session-ID: 00000000-0000-0000-0000-000000000001\r\n" +
+                    "Content-Type: text/parameters\r\nContent-Length: ${body.length}\r\n\r\n$body"
+                socket.getOutputStream().write(request.toByteArray())
+                assertTrue(socket.getInputStream().bufferedReader().readLine()?.contains("200") == true)
+            }
+            val events = trace.readText()
+            assertTrue(events.contains("callback.wait-player.done"))
+            assertTrue(events.contains("result=ended elapsed_ms="))
+            assertFalse(events.contains("movie.mov"))
+            assertFalse(events.contains("private-test"))
+        } finally {
+            NativeBridge.nativeStop(handle)
+            NativeBridge.nativeDestroy(handle)
+        }
     }
 
     @Test fun repeatedDiscoveryDisconnectAndShutdown() {

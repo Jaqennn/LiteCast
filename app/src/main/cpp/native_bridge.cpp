@@ -211,6 +211,7 @@ Java_io_github_jqssun_airplay_bridge_NativeBridge_nativeDisconnectClients(
 
     server_ctx_t *ctx = (server_ctx_t *)(intptr_t)handle;
     if (!ctx || !ctx->raop) return;
+    android_callbacks_cancel_play(&ctx->cb_ctx);
     raop_remove_known_connections(ctx->raop);
 }
 
@@ -244,6 +245,7 @@ Java_io_github_jqssun_airplay_bridge_NativeBridge_nativeDestroy(
     if (!ctx) return;
 
     litecast_trace("server.destroy.begin");
+    android_callbacks_stop_wait(&ctx->cb_ctx);
     if (ctx->raop) {
         raop_destroy(ctx->raop);
         ctx->raop = NULL;
@@ -437,11 +439,11 @@ extern "C"
 JNIEXPORT void JNICALL
 Java_io_github_jqssun_airplay_bridge_NativeBridge_nativeUpdatePlaybackInfo(
         JNIEnv *env, jobject thiz, jlong handle,
-        jfloat position, jfloat duration, jfloat rate, jboolean readyToPlay) {
+        jfloat position, jfloat duration, jfloat rate, jboolean readyToPlay, jlong playId) {
 
     server_ctx_t *ctx = (server_ctx_t *)(intptr_t)handle;
     if (!ctx) return;
-    android_callbacks_update_playback_info(&ctx->cb_ctx, position, duration, rate, readyToPlay ? 1 : 0);
+    android_callbacks_update_playback_info(&ctx->cb_ctx, position, duration, rate, readyToPlay ? 1 : 0, playId);
 }
 
 extern "C"

@@ -120,7 +120,8 @@ class FeedbackScreenTest {
         assertTrue(shared.orEmpty().contains("LC-AIRPLAY-LAST-RUN"))
         assertTrue(shared.orEmpty().contains("stage.30"))
         assertTrue(shared.orEmpty().contains("mirror.gate.open"))
-        assertTrue(shared.orEmpty().contains("DLNA cover failed HTTP=403 URL=https://music.example/cover.jpg"))
+        assertTrue(shared.orEmpty().contains("DLNA cover failed HTTP=403 URL=[URL]"))
+        assertTrue("Media addresses must not reach QR feedback", "music.example" !in shared.orEmpty())
     }
 
     @Test

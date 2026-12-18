@@ -30,6 +30,8 @@ jobs:
         run: |
           gcc -std=c11 -pthread -I"$JAVA_HOME/include" -I"$JAVA_HOME/include/linux" -Iapp/src/main/cpp app/src/main/cpp/android_jni_thread.c app/src/main/cpp/tests/jni_thread_test.c -o /tmp/jni-thread-test
           /tmp/jni-thread-test
+          gcc -std=c11 -pthread -Wall -Wextra -Werror -Iapp/src/main/cpp app/src/main/cpp/tests/playback_wait_test.c -o /tmp/playback-wait-test
+          /tmp/playback-wait-test
 
       - name: Native audio buffer regression
         run: |

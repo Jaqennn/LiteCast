@@ -28,18 +28,22 @@ object Diagnostics {
         override fun initialValue() = SimpleDateFormat("HH:mm:ss.SSS", Locale.ROOT)
     }
 
-    /** Current-process details for the user-initiated feedback export, including sender artwork URLs. */
-    internal fun appendDlna(message: String) {
+    /** Sanitize before retaining events, including the independent artwork logger. */
+    internal fun appendDlna(message: String): String {
+        val safe = DiagnosticReport.event(message.take(8192))
         val time = android.text.format.DateFormat.format("HH:mm:ss", System.currentTimeMillis())
-        val line = "$time ${message.take(8192)}"
+        val line = "$time $safe"
         dlna.update { events -> events.takeLast(95) + line }
+        return safe
     }
 
     /** Current-process AirPlay discovery, bind, video codec and player lifecycle events for feedback export. */
-    internal fun appendAirPlay(message: String) {
+    internal fun appendAirPlay(message: String): String {
+        val safe = DiagnosticReport.event(message.take(2048))
         val time = eventTimeFmt.get()!!.format(Date())
-        val line = "$time ${message.take(2048)}"
+        val line = "$time $safe"
         airPlay.update { events -> events.takeLast(119) + line }
+        return safe
     }
 
     internal fun clearAirPlayEvents() {
@@ -51,9 +55,9 @@ object Diagnostics {
         dlnaEvents: List<String>,
         airPlayEvents: List<String> = emptyList(),
     ): String = buildList {
-        if (airPlayEvents.isNotEmpty()) add("AirPlay 诊断事件 / AirPlay events\n" + airPlayEvents.joinToString("\n"))
-        if (airPlay.isNotBlank()) add("AirPlay 当前运行阶段 / Current process stages\n" + airPlay.trim())
-        if (dlnaEvents.isNotEmpty()) add("DLNA 运行日志 / DLNA events\n" + dlnaEvents.joinToString("\n"))
+        if (airPlayEvents.isNotEmpty()) add("AirPlay 诊断事件 / AirPlay events\n" + airPlayEvents.joinToString("\n", transform = DiagnosticReport::event))
+        if (airPlay.isNotBlank()) add("AirPlay 当前运行阶段 / Current process stages\n" + DiagnosticReport.redact(airPlay.trim()))
+        if (dlnaEvents.isNotEmpty()) add("DLNA 运行日志 / DLNA events\n" + dlnaEvents.joinToString("\n", transform = DiagnosticReport::event))
     }.joinToString("\n\n")
     @Volatile private var stage = "application"
     private var installed = false

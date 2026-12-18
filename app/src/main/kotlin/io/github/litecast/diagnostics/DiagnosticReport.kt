@@ -21,13 +21,25 @@ data class DiagnosticReport(
 
     companion object {
         private const val LIMIT = 16_000
-        // Error messages can include signed playback URLs, local addresses and pairing data.
+        // Both crash messages and live feedback may contain signed URLs or pairing data.
+        private val url = Regex("""(?i)\b(?:https?|rtsps?|file|content|airplay|mlhls)://[^\s<>"]+""")
+        private val credential = Regex(
+            """(?i)\b(?:authorization|cookie|password|(?:access[_-]?)?token|secret|pin|(?:api[_-]?|private[_-]?|aes)?key|ekey|eiv|pk|signature)["']?\s*[:=][^\r\n]*"""
+        )
+        private val ip = Regex("""\b(?:[0-9]{1,3}\.){3}[0-9]{1,3}\b""")
+        private val mac = Regex("""(?i)\b(?:[0-9a-f]{2}:){5}[0-9a-f]{2}\b""")
+        private val senderData = Regex("""(?is)\b(?:CurrentURIMetaData|DLNA title)=(.+)""")
+
         fun redact(value: String): String = value.take(64_000)
-            .replace(Regex("(?i)\\b(?:https?|rtsp|file)://[^\\s<>\\\"]+"), "[URL]")
-            .replace(Regex("(?i)\\b(?:authorization|cookie|password|token|secret|pin)\\s*[:=][^\\r\\n]*"), "[private data]")
-            .replace(Regex("\\b(?:[0-9]{1,3}\\.){3}[0-9]{1,3}\\b"), "[IP]")
-            .replace(Regex("(?i)\\b(?:[0-9a-f]{2}:){5}[0-9a-f]{2}\\b"), "[MAC]")
+            .replace(url, "[URL]")
+            .replace(credential, "[private data]")
+            .replace(ip, "[IP]")
+            .replace(mac, "[MAC]")
             .take(LIMIT)
+
+        internal fun event(value: String): String = redact(
+            value.replace(senderData) { it.value.substringBefore('=') + "=[metadata]" }
+        )
 
         /** Bound recursion and output even for malformed/cyclic exception chains. */
         fun describe(error: Throwable): String {

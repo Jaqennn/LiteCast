@@ -59,6 +59,7 @@ class VideoRendererLifecycleTest {
         private val failDequeueInput: Boolean = false,
         private val failRender: Boolean = false,
         private val emitOutputOnce: Boolean = true,
+        private var delayedPolls: Int = 0,
     ) : VideoCodecHandle {
         private var released = false
         private var outputRemaining = if (emitOutputOnce) 1 else 0
@@ -91,6 +92,10 @@ class VideoRendererLifecycleTest {
         }
 
         override fun dequeueOutputBuffer(info: MediaCodec.BufferInfo, timeoutUs: Long): Int {
+            if (delayedPolls > 0) {
+                delayedPolls--
+                return MediaCodec.INFO_TRY_AGAIN_LATER
+            }
             if (outputRemaining > 0) {
                 outputRemaining--
                 info.presentationTimeUs = 1000L
@@ -121,6 +126,50 @@ class VideoRendererLifecycleTest {
         }
     }
 
+    @Test
+    fun staticScreenDrainsDelayedOutputWithoutAnotherInputFrame() {
+        val (renderer, surface) = newRenderer()
+        val rendered = CountDownLatch(1)
+        val events = CopyOnWriteArrayList<String>()
+        val live = AtomicInteger()
+        renderer.testCandidateProvider = { _, _, _ -> VideoCodecCandidate("hw", false) }
+        renderer.codecFactory = { FakeCodec(it, events, live, AtomicInteger(), delayedPolls = 2) }
+        renderer.stageCallback = { if (it == "video.first-frame") rendered.countDown() }
+
+        try {
+            renderer.setResolution(1280, 720)
+            renderer.startSession(12L)
+            renderer.feedFrame(h264Idr(), 1_000_000L, false)
+            assertTrue(rendered.await(2, TimeUnit.SECONDS))
+            assertEquals(1, events.count { it == "queue:hw" })
+            assertEquals(1, events.count { it == "render:hw" })
+        } finally {
+            renderer.stopSession(12L)
+            surface.release()
+        }
+        assertEquals(0, live.get())
+    }
+
+    @Test
+    fun lateKeyframeCannotOpenReplacementStreamOrClaimItsFirstInput() {
+        val (renderer, surface) = newRenderer()
+        val diagnostics = CopyOnWriteArrayList<String>()
+        renderer.diagnosticCallback = { diagnostics.add(it) }
+        try {
+            renderer.armSessionGate(10L)
+            renderer.armSessionGate(11L)
+            renderer.feedFrame(h264Idr(), 1_000_000L, false, sessionId = 10L)
+            assertTrue(diagnostics.isEmpty())
+            renderer.feedFrame(h264Idr(), 2_000_000L, false, sessionId = 11L)
+            renderer.feedFrame(h264PFrame(), 3_000_000L, false, sessionId = 11L)
+            assertTrue(diagnostics.single().contains("video.input.first sid=11"))
+            assertTrue(diagnostics.single().contains("gated=true"))
+        } finally {
+            renderer.stopSession(11L)
+            surface.release()
+        }
+    }
+
     private fun newRenderer(): Pair<VideoRenderer, Surface> {
         val ctx = ApplicationProvider.getApplicationContext<Context>()
         val renderer = VideoRenderer(ctx)
@@ -128,6 +177,23 @@ class VideoRendererLifecycleTest {
         renderer.testSurfaceProvider = { surface }
         renderer.scheduledOutputBufferRelease = false
         return renderer to surface
+    }
+
+    @Test
+    fun oldSurfaceDestructionDoesNotClearNewDisplay() {
+        val (renderer, old) = newRenderer()
+        val replacement = Surface(SurfaceTexture(2))
+        try {
+            renderer.setSurface(old)
+            renderer.setSurface(replacement)
+            renderer.clearSurface(old)
+            assertTrue(renderer.hasDisplaySurface())
+            renderer.clearSurface(replacement)
+            assertFalse(renderer.hasDisplaySurface())
+        } finally {
+            old.release()
+            replacement.release()
+        }
     }
 
     @Test
@@ -201,6 +267,7 @@ class VideoRendererLifecycleTest {
 
             renderer.feedFrame(h264Idr(), 10_000_000L, isH265 = false)
             renderer.openGateAndFlush(sessionId = 2L)
+            renderer.setResolution(1920, 1080, sessionId = 1L)
             renderer.feedFrame(h264PFrame(), 20_000_000L, isH265 = false)
 
             assertEquals("Session 2 must remain active with 1 live codec", 1, live.get())

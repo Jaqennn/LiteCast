@@ -1,0 +1,380 @@
+diff --git a/lib/airplay_video.c b/lib/airplay_video.c
+index a5e838a..20c6bad 100644
+--- a/lib/airplay_video.c
++++ b/lib/airplay_video.c
+@@ -174 +174 @@ void set_apple_session_id(airplay_video_t *airplay_video, const char * apple_ses
+-    assert(apple_session_id && len == 36);
++    assert(apple_session_id && len);
+@@ -189 +189 @@ void set_playback_uuid(airplay_video_t *airplay_video, const char *playback_uuid
+-    assert(playback_uuid && len == 36);
++    assert(playback_uuid && len); /* Non-UUID senders use the location as cache key. */
+diff --git a/lib/http_handlers.h b/lib/http_handlers.h
+index b0adae4..4d69efc 100644
+--- a/lib/http_handlers.h
++++ b/lib/http_handlers.h
+@@ -586,0 +587,11 @@ http_handler_action(raop_conn_t *conn, http_request_t *request, http_response_t
++        /* Initial FCUP requests run serially. Do not let a delayed response
++         * from a previous /play for the same Apple session start a new URL. */
++        if (!get_initial_fetch_complete(airplay_video)) {
++            plist_t reply = plist_dict_get_item(req_params_node, "FCUP_Response_RequestID");
++            if (reply) plist_get_uint_val(reply, &uint_val);
++            if (!raop->initial_request || (reply && uint_val != raop->initial_request)) {
++                litecast_trace("video.playlist.ignored");
++                goto post_action_error;
++            }
++            uint_val = 0;
++        }
+@@ -659,0 +671,5 @@ http_handler_action(raop_conn_t *conn, http_request_t *request, http_response_t
++            if (get_initial_fetch_complete(airplay_video) || !get_uri_prefix(airplay_video)) {
++                free(playlist);
++                plist_mem_free(fcup_response_url);
++                goto post_action_error;
++            }
+@@ -701,0 +718 @@ http_handler_action(raop_conn_t *conn, http_request_t *request, http_response_t
++            raop->initial_request = ++raop->fcup_seq;
+@@ -703,2 +720 @@ http_handler_action(raop_conn_t *conn, http_request_t *request, http_response_t
+-                                                             apple_session_id,
+-                                                             get_next_FCUP_RequestID(airplay_video));
++                         apple_session_id, raop->initial_request);
+@@ -710 +726 @@ http_handler_action(raop_conn_t *conn, http_request_t *request, http_response_t
+-                                                get_start_position_seconds(airplay_video));
++                                                get_start_position_seconds(airplay_video), raop->play_id);
+@@ -748,0 +765,15 @@ static char *_plist_dup_string(plist_t dict, const char *key) {
++/* A video channel can be opened just for probing. Switch away from RTP
++ * only when /play has supplied a usable media location. */
++static void begin_play(raop_conn_t *conn, bool fetching_playlist) {
++    raop_t *raop = conn->raop;
++    raop_conn_t *rtp = httpd_get_connection_by_type(raop->httpd, CONNECTION_TYPE_RAOP, 1);
++    if (rtp) {
++        if (rtp->raop_rtp_mirror) raop_rtp_mirror_stop(rtp->raop_rtp_mirror);
++        if (rtp->raop_rtp) raop_rtp_stop(rtp->raop_rtp);
++        if (rtp->raop_ntp) raop_ntp_stop(rtp->raop_ntp);
++    }
++    raop->video_play_conn = conn;
++    raop->initial_request = 0;
++    conn->play_id = raop->play_id = raop->callbacks.on_video_prepare(raop->callbacks.cls, fetching_playlist);
++}
++
+@@ -766 +797 @@ http_handler_play(raop_conn_t *conn, http_request_t *request, http_response_t *r
+-    if (!apple_session_id) {
++    if (!apple_session_id || !*apple_session_id) {
+@@ -844 +875,2 @@ http_handler_play(raop_conn_t *conn, http_request_t *request, http_response_t *r
+-    if (!playback_uuid) {
++    if (!playback_uuid || !*playback_uuid) {
++        free(playback_uuid);
+@@ -845,0 +878 @@ http_handler_play(raop_conn_t *conn, http_request_t *request, http_response_t *r
++        if (!playback_uuid) goto play_error;
+@@ -860 +893,5 @@ http_handler_play(raop_conn_t *conn, http_request_t *request, http_response_t *r
+-    if (id >= 0 && !get_playback_location(raop->airplay_video[id])) {
++    /* A cancelled FCUP handshake may have a proxy URL but no playlist. */
++    if (id >= 0 && (!get_apple_session_id(raop->airplay_video[id]) ||
++                    strcmp(get_apple_session_id(raop->airplay_video[id]), apple_session_id) ||
++                    !get_playback_location(raop->airplay_video[id]) ||
++                    (get_uri_prefix(raop->airplay_video[id]) && !get_initial_fetch_complete(raop->airplay_video[id])))) {
+@@ -879,0 +917 @@ http_handler_play(raop_conn_t *conn, http_request_t *request, http_response_t *r
++        begin_play(conn, false);
+@@ -882,2 +920 @@ http_handler_play(raop_conn_t *conn, http_request_t *request, http_response_t *r
+-                                      resume_pos > start_pos ? resume_pos : start_pos);
+-        raop->video_play_conn = (void *) conn;
++                                      resume_pos > start_pos ? resume_pos : start_pos, raop->play_id);
+@@ -917,3 +954,5 @@ http_handler_play(raop_conn_t *conn, http_request_t *request, http_response_t *r
+-    raop->airplay_video[id] = airplay_video_init(raop, raop->port, raop->lang);
+-    airplay_video = hls_get_current_video(raop);
+-    assert(airplay_video);
++    airplay_video = raop->airplay_video[id] = airplay_video_init(raop, raop->port, raop->lang);
++    if (!airplay_video) {
++        raop->current_video = -1;
++        goto play_error;
++    }
+@@ -961,2 +1000,2 @@ http_handler_play(raop_conn_t *conn, http_request_t *request, http_response_t *r
+-        if (!playback_location) {
+-            printf("Memeory allocation failed (playback_location)\n");
++        if (!uri_prefix) {
++            printf("Memory allocation failed (uri_prefix)\n");
+@@ -971 +1010,3 @@ http_handler_play(raop_conn_t *conn, http_request_t *request, http_response_t *r
+-        fcup_request((void *) conn, playback_location, apple_session_id, get_next_FCUP_RequestID(airplay_video));
++        begin_play(conn, true);
++        raop->initial_request = ++raop->fcup_seq;
++        fcup_request((void *) conn, playback_location, apple_session_id, raop->initial_request);
+@@ -974,0 +1016 @@ http_handler_play(raop_conn_t *conn, http_request_t *request, http_response_t *r
++        begin_play(conn, false);
+@@ -977,2 +1019,2 @@ http_handler_play(raop_conn_t *conn, http_request_t *request, http_response_t *r
+-                                      start_position_seconds);
+-        raop->callbacks.on_video_wait_ready(raop->callbacks.cls);
++                                      start_position_seconds, raop->play_id);
++        raop->callbacks.on_video_wait_ready(raop->callbacks.cls, raop->play_id, httpd_has_input, raop->httpd);
+@@ -980 +1022 @@ http_handler_play(raop_conn_t *conn, http_request_t *request, http_response_t *r
+-        logger_log(raop->logger, LOGGER_ERR, "Content-Location has unsupported form:\n%s\n", playback_location);
++        logger_log(raop->logger, LOGGER_ERR, "Unsupported Content-Location");
+@@ -984,2 +1025,0 @@ http_handler_play(raop_conn_t *conn, http_request_t *request, http_response_t *r
+-    raop->video_play_conn = (void *) conn;
+-
+@@ -1064 +1104 @@ http_handler_hls(raop_conn_t *conn,  http_request_t *request, http_response_t *r
+-            logger_log(raop->logger, LOGGER_ERR,"requested media playlist %s not found", url); 
++            logger_log(raop->logger, LOGGER_ERR, "Requested media playlist not found");
+@@ -1068 +1108 @@ http_handler_hls(raop_conn_t *conn,  http_request_t *request, http_response_t *r
+-                         get_next_FCUP_RequestID(airplay_video));
++                         ++raop->fcup_seq);
+diff --git a/lib/httpd.c b/lib/httpd.c
+index 56a3742..6b77e20 100644
+--- a/lib/httpd.c
++++ b/lib/httpd.c
+@@ -21,0 +22 @@
++#include <poll.h>
+@@ -154,0 +156,17 @@ httpd_get_connection_by_type (httpd_t *httpd, connection_type_t type, int instan
++/* Called only by the httpd worker while holding a direct /play response. */
++bool httpd_has_input(void *server) {
++    httpd_t *httpd = server;
++    struct pollfd fds[MAX_CONNECTIONS + 2] = {
++        { httpd->server_fd4, POLLIN, 0 }, { httpd->server_fd6, POLLIN, 0 }
++    };
++    int n = 2;
++    for (int i = 0; i < httpd->max_connections; i++) {
++        http_connection_t *conn = &httpd->connections[i];
++        /* Routine RAOP feedback and playlist traffic should not end a Mac's
++         * timeline wait. AirPlay commands, disconnects and new senders can. */
++        if (conn->connected && (conn->type == CONNECTION_TYPE_AIRPLAY || conn->type == CONNECTION_TYPE_UNKNOWN))
++            fds[n++] = (struct pollfd){ conn->socket_fd, POLLIN, 0 };
++    }
++    return poll(fds, n, 0) > 0;
++}
++
+@@ -455 +473 @@ httpd_thread(void *arg)
+-            if (!connection->connected) {
++            if (!connection->connected || connection->pending_remove) {
+diff --git a/lib/httpd.h b/lib/httpd.h
+index 72cc137..054b644 100644
+--- a/lib/httpd.h
++++ b/lib/httpd.h
+@@ -39,0 +40 @@ typedef struct httpd_callbacks_s httpd_callbacks_t;
++bool httpd_has_input(void *server);
+diff --git a/lib/raop.c b/lib/raop.c
+index 07564e1..120b987 100644
+--- a/lib/raop.c
++++ b/lib/raop.c
+@@ -91,0 +92,3 @@ struct raop_s {
++    uint64_t play_id;
++    unsigned int fcup_seq;
++    unsigned int initial_request;
+@@ -120,0 +124 @@ struct raop_conn_s {
++    uint64_t play_id;
+@@ -299,24 +302,0 @@ conn_request(void *ptr, http_request_t *request, http_response_t **response) {
+-            /* airplay video has been requested: shut down any running RAOP udp services */
+-            raop_conn_t *raop_conn = (raop_conn_t *) httpd_get_connection_by_type(raop->httpd, CONNECTION_TYPE_RAOP, 1);
+-            if (raop_conn) {
+-                raop_rtp_mirror_t *raop_rtp_mirror = raop_conn->raop_rtp_mirror;
+-                if (raop_rtp_mirror) {
+-                    logger_log(raop->logger, LOGGER_DEBUG, "New AirPlay connection: stopping RAOP mirror"
+-                               " service on RAOP connection %p", raop_conn);
+-                    raop_rtp_mirror_stop(raop_rtp_mirror);
+-                }
+-
+-                raop_rtp_t *raop_rtp = raop_conn->raop_rtp;
+-                if (raop_rtp) {
+-                    logger_log(raop->logger, LOGGER_DEBUG, "New AirPlay connection: stopping RAOP audio"
+-                               " service on RAOP connection %p", raop_conn);
+-                    raop_rtp_stop(raop_rtp);
+-                }
+-
+-                raop_ntp_t *raop_ntp = raop_conn->raop_ntp;
+-                if (raop_rtp) {
+-                    logger_log(raop->logger, LOGGER_DEBUG, "New AirPlay connection: stopping NTP time"
+-                               " service on RAOP connection %p", raop_conn);
+-                    raop_ntp_stop(raop_ntp);
+-                }
+-            }
+@@ -399,2 +379,3 @@ conn_request(void *ptr, http_request_t *request, http_response_t **response) {
+-    if (client_session_id) {
+-        assert(!strcmp(client_session_id, conn->client_session_id));
++    if (client_session_id && (!conn->client_session_id || strcmp(client_session_id, conn->client_session_id))) {
++        http_response_init(*response, protocol, 400, "Session mismatch");
++        goto finish;
+@@ -478,0 +460,13 @@ conn_request(void *ptr, http_request_t *request, http_response_t **response) {
++    /* A late /stop or /rate from the previous sender must not control the new
++       player. A fresh connection for the same Apple session remains valid. */
++    if (handler == http_handler_stop || handler == http_handler_rate ||
++        handler == http_handler_scrub || handler == http_handler_action) {
++        raop_conn_t *active = raop->video_play_conn;
++        const char *owner = active ? active->client_session_id : (raop->current_video >= 0 ?
++            get_apple_session_id(raop->airplay_video[raop->current_video]) : NULL);
++        if (!owner || !client_session_id || strcmp(client_session_id, owner) ||
++            (handler != http_handler_action && conn->play_id && conn->play_id != raop->play_id)) {
++            litecast_trace("video.control.ignored");
++            goto finish;
++        }
++    }
+diff --git a/lib/raop.h b/lib/raop.h
+index ac7b69c..9ad3816 100644
+--- a/lib/raop.h
++++ b/lib/raop.h
+@@ -76 +76 @@ struct raop_callbacks_s {
+-    void  (*video_process)(void *cls, raop_ntp_t *ntp, video_decode_struct *data);
++    void  (*video_process)(void *cls, raop_ntp_t *ntp, video_decode_struct *data, uint64_t run_id);
+@@ -98,2 +98,3 @@ struct raop_callbacks_s {
+-    void  (*video_report_size)(void *cls, float *width_source, float *height_source, float *width, float *height);
+-    void  (*mirror_video_running)(void *cls, bool is_running);
++    void  (*video_report_size)(void *cls, float *width_source, float *height_source, float *width, float *height, uint64_t run_id);
++    void (*mirror_error)(void *cls, uint64_t run_id, int reason);
++    uint64_t (*mirror_video_running)(void *cls, bool is_running, uint64_t run_id);
+@@ -108,2 +109,3 @@ struct raop_callbacks_s {
+-    void  (*on_video_play) (void *cls, const char *location, const float start_position);
+-    void  (*on_video_wait_ready) (void *cls);
++    uint64_t (*on_video_prepare)(void *cls, bool fetching_playlist);
++    void  (*on_video_play) (void *cls, const char *location, const float start_position, uint64_t id);
++    void  (*on_video_wait_ready) (void *cls, uint64_t id, bool (*has_input)(void *), void *server);
+diff --git a/lib/raop_handlers.h b/lib/raop_handlers.h
+index 95d2272..a2fc03e 100644
+--- a/lib/raop_handlers.h
++++ b/lib/raop_handlers.h
+@@ -905,0 +906,5 @@ raop_handler_setup(raop_conn_t *conn,
++        /* A fresh key exchange may reuse the RTSP connection. Join the old
++         * workers before replacing the timing service they reference. */
++        if (conn->raop_rtp) raop_rtp_destroy(conn->raop_rtp);
++        if (conn->raop_rtp_mirror) raop_rtp_mirror_destroy(conn->raop_rtp_mirror);
++        if (conn->raop_ntp) raop_ntp_destroy(conn->raop_ntp);
+@@ -946 +951 @@ raop_handler_setup(raop_conn_t *conn,
+-            uint64_t type;
++            uint64_t type = 0;
+@@ -947,0 +953,3 @@ raop_handler_setup(raop_conn_t *conn,
++            char stage[64];
++            snprintf(stage, sizeof(stage), "setup.stream type=%llu", (unsigned long long)type);
++            litecast_trace(stage);
+@@ -964 +972 @@ raop_handler_setup(raop_conn_t *conn,
+-                    logger_log(raop->logger, LOGGER_DEBUG, "Mirroring initialized successfully");
++                    if (!dport) http_response_set_disconnect(response, 1);
+@@ -966 +974 @@ raop_handler_setup(raop_conn_t *conn,
+-                    logger_log(raop->logger, LOGGER_ERR, "Mirroring not initialized at SETUP, playing will fail!");
++                    raop->callbacks.mirror_error(raop->callbacks.cls, 0, 1);
+@@ -1019 +1027,6 @@ raop_handler_setup(raop_conn_t *conn,
+-                    if (req_stream_using_screen_node) {
++                    bool_val = 0;  /* never inherit isMedia if this key has a different type */
++                    if (PLIST_IS_UINT(req_stream_using_screen_node)) {
++                        uint64_t screen = 0;
++                        plist_get_uint_val(req_stream_using_screen_node, &screen);
++                        usingScreen = screen != 0;
++                    } else if (req_stream_using_screen_node) {
+@@ -1022,0 +1036 @@ raop_handler_setup(raop_conn_t *conn,
++                        litecast_trace("setup.usingScreen.absent");
+@@ -1056,0 +1071,2 @@ raop_handler_setup(raop_conn_t *conn,
++    } else {
++        litecast_trace("setup.no-streams");
+@@ -1283,0 +1300,2 @@ raop_handler_teardown(raop_conn_t *conn,
++    litecast_trace(teardown_96 ? (teardown_110 ? "teardown.audio-video" : "teardown.audio") :
++                   (teardown_110 ? "teardown.mirror" : "teardown.session"));
+@@ -1293 +1311,2 @@ raop_handler_teardown(raop_conn_t *conn,
+-    } else if (teardown_110) {
++    }
++    if (teardown_110) {
+@@ -1303 +1322 @@ raop_handler_teardown(raop_conn_t *conn,
+-    } else {
++    } else if (!teardown_96) {
+@@ -1317 +1336,2 @@ raop_handler_teardown(raop_conn_t *conn,
+-        if (hls_count) {
++        /* A late RTP teardown during handoff does not own a live /play. */
++        if (hls_count && !raop->video_play_conn) {
+diff --git a/lib/raop_rtp_mirror.c b/lib/raop_rtp_mirror.c
+index 2efee1b..b10ad27 100644
+--- a/lib/raop_rtp_mirror.c
++++ b/lib/raop_rtp_mirror.c
+@@ -18,0 +19 @@
++#include "native_trace.h"
+@@ -106,0 +108,2 @@ struct raop_rtp_mirror_s {
++    uint64_t run_id;
++    uint64_t stream_id;
+@@ -171,0 +175,8 @@ raop_rtp_mirror_init_aes(raop_rtp_mirror_t *raop_rtp_mirror, uint64_t *streamCon
++    /* A repeated SETUP may retransmit the original stream, or replace it.
++     * Never re-key a buffer while its TCP worker is decrypting a frame. */
++    MUTEX_LOCK(raop_rtp_mirror->run_mutex);
++    bool duplicate = raop_rtp_mirror->running && raop_rtp_mirror->stream_id == *streamConnectionID;
++    MUTEX_UNLOCK(raop_rtp_mirror->run_mutex);
++    if (duplicate) return;
++    raop_rtp_mirror_stop(raop_rtp_mirror);
++    raop_rtp_mirror->stream_id = *streamConnectionID;
+@@ -204,0 +216 @@ raop_rtp_mirror_thread(void *arg)
++    bool read_error = false;
+@@ -258,0 +271 @@ raop_rtp_mirror_thread(void *arg)
++            litecast_trace("mirror.tcp.accepted");
+@@ -313,0 +327 @@ raop_rtp_mirror_thread(void *arg)
++                CLOSESOCKET(stream_fd);
+@@ -318 +332 @@ raop_rtp_mirror_thread(void *arg)
+-                if (sock_err == SOCKET_ERRORNAME(EAGAIN) || sock_err == SOCKET_ERRORNAME(EWOULDBLOCK)) continue; // Timeouts can happen even if the connection is fine
++                if (sock_err == EINTR || sock_err == EAGAIN || sock_err == EWOULDBLOCK) continue;
+@@ -321 +335,2 @@ raop_rtp_mirror_thread(void *arg)
+-                if (sock_err == SOCKET_ERRORNAME(ECONNRESET)) conn_reset = true;; 
++                conn_reset = sock_err == SOCKET_ERRORNAME(ECONNRESET);
++                read_error = !conn_reset;
+@@ -387 +402 @@ raop_rtp_mirror_thread(void *arg)
+-                if (sock_err == SOCKET_ERRORNAME(EAGAIN) || sock_err == SOCKET_ERRORNAME(EWOULDBLOCK)) continue; // Timeouts can happen even if the connection is fine
++                if (sock_err == EINTR || sock_err == EAGAIN || sock_err == EWOULDBLOCK) continue;
+@@ -389 +404,2 @@ raop_rtp_mirror_thread(void *arg)
+-                if (errno == SOCKET_ERRORNAME(ECONNRESET)) conn_reset = true;
++                conn_reset = sock_err == SOCKET_ERRORNAME(ECONNRESET);
++                read_error = !conn_reset;
+@@ -560 +576 @@ raop_rtp_mirror_thread(void *arg)
+-                raop_rtp_mirror->callbacks.video_process(raop_rtp_mirror->callbacks.cls, raop_rtp_mirror->ntp, &video_data);
++                raop_rtp_mirror->callbacks.video_process(raop_rtp_mirror->callbacks.cls, raop_rtp_mirror->ntp, &video_data, raop_rtp_mirror->run_id);
+@@ -614 +630 @@ raop_rtp_mirror_thread(void *arg)
+-                    raop_rtp_mirror->callbacks.video_report_size(raop_rtp_mirror->callbacks.cls, &width_source, &height_source, &width, &height);
++                    raop_rtp_mirror->callbacks.video_report_size(raop_rtp_mirror->callbacks.cls, &width_source, &height_source, &width, &height, raop_rtp_mirror->run_id);
+@@ -641 +657 @@ raop_rtp_mirror_thread(void *arg)
+-                            conn_reset = true;
++                            unsupported_codec = true;
+@@ -647 +663 @@ raop_rtp_mirror_thread(void *arg)
+-                        conn_reset = true;
++                        unsupported_codec = true;
+@@ -720 +736 @@ raop_rtp_mirror_thread(void *arg)
+-                            conn_reset = true;
++                            unsupported_codec = true;
+@@ -726 +742 @@ raop_rtp_mirror_thread(void *arg)
+-                        conn_reset = true;
++                        unsupported_codec = true;
+@@ -837,0 +854,2 @@ raop_rtp_mirror_thread(void *arg)
++    free(payload);
++    free(sps_pps);
+@@ -844,0 +863 @@ raop_rtp_mirror_thread(void *arg)
++    bool failed = raop_rtp_mirror->running && (unsupported_codec || read_error);
+@@ -846,0 +866,4 @@ raop_rtp_mirror_thread(void *arg)
++    if (failed) {
++        raop_rtp_mirror->callbacks.mirror_error(raop_rtp_mirror->callbacks.cls,
++                                                raop_rtp_mirror->run_id, unsupported_codec ? 3 : 4);
++    }
+@@ -848 +871,2 @@ raop_rtp_mirror_thread(void *arg)
+-        raop_rtp_mirror->callbacks.mirror_video_running(raop_rtp_mirror->callbacks.cls, false);
++        raop_rtp_mirror->callbacks.mirror_video_running(raop_rtp_mirror->callbacks.cls, false,
++                                                         raop_rtp_mirror->run_id);
+@@ -857,2 +881,2 @@ raop_rtp_mirror_thread(void *arg)
+-        CLOSESOCKET(raop_rtp_mirror->mirror_data_sock);
+-        raop_rtp_mirror_stop(raop_rtp_mirror);
++        /* The owner joins this thread and closes the listener. */
++        litecast_trace("mirror.unsupported-codec");
+@@ -907 +931,2 @@ raop_rtp_mirror_start(raop_rtp_mirror_t *raop_rtp_mirror, unsigned short *mirror
+-    if (raop_rtp_mirror->running || !raop_rtp_mirror->joined) {
++    if (raop_rtp_mirror->running) {
++        *mirror_data_lport = raop_rtp_mirror->mirror_data_lport;
+@@ -918,0 +944,2 @@ raop_rtp_mirror_start(raop_rtp_mirror_t *raop_rtp_mirror, unsigned short *mirror
++        *mirror_data_lport = 0;
++        raop_rtp_mirror->callbacks.mirror_error(raop_rtp_mirror->callbacks.cls, 0, 1);
+@@ -928,2 +955,11 @@ raop_rtp_mirror_start(raop_rtp_mirror_t *raop_rtp_mirror, unsigned short *mirror
+-    if (raop_rtp_mirror->callbacks.mirror_video_running) {
+-        raop_rtp_mirror->callbacks.mirror_video_running(raop_rtp_mirror->callbacks.cls, true);
++    /* The worker first takes run_mutex. Publish its generation before releasing it. */
++    if (pthread_create(&raop_rtp_mirror->thread_mirror, NULL, raop_rtp_mirror_thread, raop_rtp_mirror) != 0) {
++        raop_rtp_mirror->running = 0;
++        raop_rtp_mirror->joined = 1;
++        CLOSESOCKET(raop_rtp_mirror->mirror_data_sock);
++        raop_rtp_mirror->mirror_data_sock = -1;
++        *mirror_data_lport = 0;
++        raop_rtp_mirror->callbacks.mirror_error(raop_rtp_mirror->callbacks.cls, 0, 2);
++    } else if (raop_rtp_mirror->callbacks.mirror_video_running) {
++        raop_rtp_mirror->run_id =
++            raop_rtp_mirror->callbacks.mirror_video_running(raop_rtp_mirror->callbacks.cls, true, 0);
+@@ -931,2 +966,0 @@ raop_rtp_mirror_start(raop_rtp_mirror_t *raop_rtp_mirror, unsigned short *mirror
+-
+-    THREAD_CREATE(raop_rtp_mirror->thread_mirror, raop_rtp_mirror_thread, raop_rtp_mirror);
+@@ -939,2 +973 @@ void raop_rtp_mirror_stop(raop_rtp_mirror_t *raop_rtp_mirror) {
+-    /* Check that we are running and thread is not
+-     * joined (should never be while still running) */
++    /* A self-exited worker can still be in its final callback. */
+@@ -942 +975 @@ void raop_rtp_mirror_stop(raop_rtp_mirror_t *raop_rtp_mirror) {
+-    if (!raop_rtp_mirror->running || raop_rtp_mirror->joined) {
++    if (raop_rtp_mirror->joined) {

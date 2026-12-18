@@ -4,6 +4,7 @@
  */
 
 #include <stdlib.h>
+#include <stdio.h>
 #include <string.h>
 #include <time.h>
 #include <errno.h>
@@ -16,6 +17,17 @@
 #define TAG "AirPlayNative"
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, TAG, __VA_ARGS__)
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, TAG, __VA_ARGS__)
+
+/* Receiver-local generations survive native server restarts. Never expose
+   streamConnectionID, client IDs or pointers to diagnostics. */
+static uint64_t _next_stream_id(void) {
+    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    static uint64_t last;
+    pthread_mutex_lock(&lock);
+    uint64_t id = ++last;
+    pthread_mutex_unlock(&lock);
+    return id;
+}
 
 static void _clear_exception(JNIEnv *env) {
     if (env && (*env)->ExceptionCheck(env)) {
@@ -76,13 +88,7 @@ void android_callbacks_init(android_callback_ctx_t *ctx, JNIEnv *env, jobject ca
     memset(ctx->registered_keys, 0, sizeof(ctx->registered_keys));
 
     pthread_mutex_init(&ctx->playback_info_lock, NULL);
-    pthread_condattr_t cond_attr;
-    pthread_condattr_init(&cond_attr);
-    pthread_condattr_setclock(&cond_attr, CLOCK_MONOTONIC);
-    pthread_cond_init(&ctx->play_ready_cond, &cond_attr);
-    pthread_condattr_destroy(&cond_attr);
-    ctx->play_ready = 0;
-    ctx->play_stopping = 0;
+    playback_wait_init(&ctx->wait);
     ctx->playback_position = 0.0;
     /* -1.0 is the video finished sentinel, reserved for _video_stop */
     ctx->playback_duration = 0.0;
@@ -90,25 +96,28 @@ void android_callbacks_init(android_callback_ctx_t *ctx, JNIEnv *env, jobject ca
     ctx->playback_ready = 0;
 
     jclass cls = (*env)->GetObjectClass(env, callback_obj);
-    ctx->on_video_data = (*env)->GetMethodID(env, cls, "onVideoData", "([BJZ)V");
+    ctx->on_video_data = (*env)->GetMethodID(env, cls, "onVideoData", "([BJZJ)V");
     ctx->on_audio_format = (*env)->GetMethodID(env, cls, "onAudioFormat", "(IIZ)V");
-    ctx->on_video_size = (*env)->GetMethodID(env, cls, "onVideoSize", "(FFFF)V");
+    ctx->on_video_size = (*env)->GetMethodID(env, cls, "onVideoSize", "(FFFFJ)V");
     ctx->on_client_volume = (*env)->GetMethodID(env, cls, "onClientVolume", "(F)V");
     ctx->on_client_volume_query = (*env)->GetMethodID(env, cls, "onClientVolumeQuery", "()F");
     ctx->on_audio_teardown = (*env)->GetMethodID(env, cls, "onAudioTeardown", "()V");
     ctx->on_conn_init = (*env)->GetMethodID(env, cls, "onConnectionInit", "()V");
     ctx->on_conn_destroy = (*env)->GetMethodID(env, cls, "onConnectionDestroy", "()V");
+    ctx->on_sender_replaced = (*env)->GetMethodID(env, cls, "onSenderReplaced", "()V");
     ctx->on_conn_reset = (*env)->GetMethodID(env, cls, "onConnectionReset", "(I)V");
     ctx->on_display_pin = (*env)->GetMethodID(env, cls, "onDisplayPin", "(Ljava/lang/String;)V");
     ctx->on_metadata = (*env)->GetMethodID(env, cls, "onMetadata", "([B)V");
     ctx->on_coverart = (*env)->GetMethodID(env, cls, "onCoverArt", "([B)V");
     ctx->on_progress = (*env)->GetMethodID(env, cls, "onProgress", "(JJJ)V");
     ctx->on_dacp_id = (*env)->GetMethodID(env, cls, "onDacpId", "(Ljava/lang/String;Ljava/lang/String;)V");
-    ctx->on_mirror_running = (*env)->GetMethodID(env, cls, "onMirrorRunning", "(Z)V");
-    ctx->on_video_play = (*env)->GetMethodID(env, cls, "onVideoPlay", "(Ljava/lang/String;F)V");
+    ctx->on_mirror_running = (*env)->GetMethodID(env, cls, "onMirrorRunning", "(ZJ)V");
+    ctx->on_mirror_error = (*env)->GetMethodID(env, cls, "onMirrorError", "(JI)V");
+    ctx->on_video_preparing = (*env)->GetMethodID(env, cls, "onVideoPreparing", "(J)V");
+    ctx->on_video_play = (*env)->GetMethodID(env, cls, "onVideoPlay", "(Ljava/lang/String;FJ)V");
     ctx->on_video_scrub = (*env)->GetMethodID(env, cls, "onVideoScrub", "(F)V");
     ctx->on_video_rate = (*env)->GetMethodID(env, cls, "onVideoRate", "(F)V");
-    ctx->on_video_stop = (*env)->GetMethodID(env, cls, "onVideoStop", "()V");
+    ctx->on_video_stop = (*env)->GetMethodID(env, cls, "onVideoStop", "(J)V");
     ctx->on_video_session_poll = (*env)->GetMethodID(env, cls, "onVideoSessionPoll", "()V");
     (*env)->DeleteLocalRef(env, cls);
 }
@@ -123,29 +132,46 @@ void android_callbacks_destroy(android_callback_ctx_t *ctx, JNIEnv *env) {
         ctx->registered_keys[i] = NULL;
     }
     ctx->registered_count = 0;
-    pthread_cond_destroy(&ctx->play_ready_cond);
+    pthread_cond_destroy(&ctx->wait.changed);
     pthread_mutex_destroy(&ctx->playback_info_lock);
 }
 
 void android_callbacks_update_playback_info(android_callback_ctx_t *ctx, double position,
-                                             double duration, float rate, int ready) {
+                                             double duration, float rate, int ready, uint64_t play_id) {
     pthread_mutex_lock(&ctx->playback_info_lock);
-    ctx->playback_position = position;
-    ctx->playback_duration = duration;
-    ctx->playback_rate = rate;
-    ctx->playback_ready = ready;
-    if (ready && !ctx->play_ready) {
-        ctx->play_ready = 1;
-        pthread_cond_broadcast(&ctx->play_ready_cond);
+    if (playback_publish(&ctx->wait, play_id, ready, duration < 0)) {
+        ctx->playback_position = position;
+        ctx->playback_duration = duration;
+        ctx->playback_rate = rate;
+        ctx->playback_ready = ready;
     }
     pthread_mutex_unlock(&ctx->playback_info_lock);
+}
+
+static uint64_t _cancel_play(android_callback_ctx_t *ctx) {
+    pthread_mutex_lock(&ctx->playback_info_lock);
+    uint64_t id = ctx->wait.id;
+    if (playback_publish(&ctx->wait, id, false, true)) {
+        ctx->playback_position = 0;
+        ctx->playback_duration = -1;
+        ctx->playback_rate = 0;
+        ctx->playback_ready = 0;
+    } else {
+        id = 0;
+    }
+    pthread_mutex_unlock(&ctx->playback_info_lock);
+    return id;
+}
+
+void android_callbacks_cancel_play(android_callback_ctx_t *ctx) {
+    _cancel_play(ctx);
 }
 
 void android_callbacks_stop_wait(android_callback_ctx_t *ctx) {
     if (!ctx) return;
     pthread_mutex_lock(&ctx->playback_info_lock);
-    ctx->play_stopping = 1;
-    pthread_cond_broadcast(&ctx->play_ready_cond);
+    ctx->wait.stopping = true;
+    pthread_cond_broadcast(&ctx->wait.changed);
     pthread_mutex_unlock(&ctx->playback_info_lock);
 }
 
@@ -158,13 +184,12 @@ static void _audio_process(void *cls, raop_ntp_t *ntp, audio_decode_struct *data
                         (int)data->ct, (int64_t)data->ntp_time_local);
 }
 
-static void _video_process(void *cls, raop_ntp_t *ntp, video_decode_struct *data) {
+static void _video_process(void *cls, raop_ntp_t *ntp, video_decode_struct *data, uint64_t run_id) {
     android_callback_ctx_t *ctx = (android_callback_ctx_t *)cls;
     JNIEnv *env = _get_env(ctx);
     if (!env || !data || !data->data || data->data_len <= 0) return;
     /* raop_rtp_mirror marks undecryptable packets by setting byte 0 (start code) to 1 */
     if (data->data[0]) {
-        LOGE("video packet decryption failed, dropping %d bytes", data->data_len);
         return;
     }
 
@@ -172,7 +197,7 @@ static void _video_process(void *cls, raop_ntp_t *ntp, video_decode_struct *data
     if (!arr) return;
     (*env)->SetByteArrayRegion(env, arr, 0, data->data_len, (jbyte *)data->data);
     (*env)->CallVoidMethod(env, ctx->callback_obj, ctx->on_video_data,
-                           arr, (jlong)data->ntp_time_local, (jboolean)data->is_h265);
+                           arr, (jlong)data->ntp_time_local, (jboolean)data->is_h265, (jlong)run_id);
     (*env)->DeleteLocalRef(env, arr);
 }
 
@@ -216,18 +241,22 @@ static void _audio_set_volume(void *cls, float volume) {
 static void _audio_get_format(void *cls, unsigned char *ct, unsigned short *spf,
                                bool *usingScreen, bool *isMedia, uint64_t *audioFormat) {
     android_callback_ctx_t *ctx = (android_callback_ctx_t *)cls;
+    char stage[96];
+    snprintf(stage, sizeof(stage), "setup.audio ct=%u spf=%u usingScreen=%d isMedia=%d",
+             (unsigned)*ct, (unsigned)*spf, *usingScreen, *isMedia);
+    litecast_trace(stage);
     JNIEnv *env = _get_env(ctx);
     if (!env) return;
     (*env)->CallVoidMethod(env, ctx->callback_obj, ctx->on_audio_format,
                            (jint)*ct, (jint)*spf, (jboolean)*usingScreen);
 }
 
-static void _video_report_size(void *cls, float *w_src, float *h_src, float *w, float *h) {
+static void _video_report_size(void *cls, float *w_src, float *h_src, float *w, float *h, uint64_t run_id) {
     android_callback_ctx_t *ctx = (android_callback_ctx_t *)cls;
     JNIEnv *env = _get_env(ctx);
     if (!env) return;
     (*env)->CallVoidMethod(env, ctx->callback_obj, ctx->on_video_size,
-                           (jfloat)*w_src, (jfloat)*h_src, (jfloat)*w, (jfloat)*h);
+                           (jfloat)*w_src, (jfloat)*h_src, (jfloat)*w, (jfloat)*h, (jlong)run_id);
 }
 
 static void _display_pin(void *cls, char *pin) {
@@ -254,6 +283,14 @@ static void _video_stop(void *cls);
 static void _video_reset(void *cls, reset_type_t t) {
     android_callback_ctx_t *ctx = (android_callback_ctx_t *)cls;
     LOGI("video_reset %d", t);
+    if (t == RESET_TYPE_NOHOLD) {
+        /* The new RTSP connection is already counted when UxPlay evicts the old one.
+         * A last-socket disconnect will never signal this handoff. */
+        _cancel_play(ctx);
+        JNIEnv *env = _get_env(ctx);
+        if (env) (*env)->CallVoidMethod(env, ctx->callback_obj, ctx->on_sender_replaced);
+        return;
+    }
     if (t == RESET_TYPE_HLS_SHUTDOWN || t == RESET_TYPE_HLS_EOS) {
         _video_stop(cls);
     }
@@ -339,13 +376,31 @@ static void _audio_set_progress(void *cls, uint32_t *start, uint32_t *curr, uint
                            (jlong)*start, (jlong)*curr, (jlong)*end);
 }
 
-static void _mirror_video_running(void *cls, bool running) {
+static uint64_t _mirror_video_running(void *cls, bool running, uint64_t run_id) {
     android_callback_ctx_t *ctx = (android_callback_ctx_t *)cls;
+    if (running) run_id = _next_stream_id();
+    char stage[96];
+    snprintf(stage, sizeof(stage), "mirror.listener.%s runId=%llu", running ? "start" : "end",
+             (unsigned long long)run_id);
+    litecast_trace(stage);
     JNIEnv *env = _get_env(ctx);
-    if (!env) return;
-    LOGI("mirror running: %d", running);
-    (*env)->CallVoidMethod(env, ctx->callback_obj, ctx->on_mirror_running, (jboolean)running);
+    if (env) (*env)->CallVoidMethod(env, ctx->callback_obj, ctx->on_mirror_running,
+                                     (jboolean)running, (jlong)run_id);
+    return run_id;
 }
+
+static void _mirror_error(void *cls, uint64_t run_id, int reason) {
+    android_callback_ctx_t *ctx = (android_callback_ctx_t *)cls;
+    if (!run_id) run_id = _next_stream_id(); /* listener setup failed before running */
+    char stage[96];
+    snprintf(stage, sizeof(stage), "mirror.error runId=%llu reason=%d",
+             (unsigned long long)run_id, reason);
+    litecast_trace(stage);
+    JNIEnv *env = _get_env(ctx);
+    if (env) (*env)->CallVoidMethod(env, ctx->callback_obj, ctx->on_mirror_error,
+                                     (jlong)run_id, (jint)reason);
+}
+
 static void _register_client(void *cls, const char *device_id, const char *pk_str, const char *name) {
     android_callback_ctx_t *ctx = (android_callback_ctx_t *)cls;
     (void)device_id; (void)name;
@@ -370,39 +425,66 @@ static bool _check_register(void *cls, const char *pk_str) {
 
 /* --- AirPlay Video (HLS) playback callbacks --- */
 
-static void _video_play(void *cls, const char *location, const float start_position) {
+static uint64_t _video_prepare(void *cls, bool fetching_playlist) {
     android_callback_ctx_t *ctx = (android_callback_ctx_t *)cls;
-    litecast_trace("callback.video-play");
+    uint64_t id = _next_stream_id();
     pthread_mutex_lock(&ctx->playback_info_lock);
-    ctx->play_ready = 0;
-    ctx->playback_position = start_position;
+    playback_begin(&ctx->wait, id);
+    ctx->playback_position = 0.0;
     ctx->playback_duration = 0.0;
     ctx->playback_rate = 0.0f;
     ctx->playback_ready = 0;
     pthread_mutex_unlock(&ctx->playback_info_lock);
+    if (fetching_playlist) {
+        litecast_trace("callback.video-prepare.hls");
+        JNIEnv *env = _get_env(ctx);
+        if (env) (*env)->CallVoidMethod(env, ctx->callback_obj, ctx->on_video_preparing, (jlong)id);
+        if (!env || (*env)->ExceptionCheck(env)) {
+            _clear_exception(env);
+            _cancel_play(ctx);
+        }
+    }
+    return id;
+}
+
+static void _video_play(void *cls, const char *location, const float start_position, uint64_t id) {
+    android_callback_ctx_t *ctx = (android_callback_ctx_t *)cls;
+    pthread_mutex_lock(&ctx->playback_info_lock);
+    bool current = playback_current(&ctx->wait, id);
+    if (current) ctx->playback_position = start_position;
+    pthread_mutex_unlock(&ctx->playback_info_lock);
+    if (!current) {
+        litecast_trace("callback.video-play.ignored");
+        return;
+    }
+    litecast_trace("callback.video-play");
     JNIEnv *env = _get_env(ctx);
-    if (!env || !location) return;
-    jstring jloc = _new_utf8_string(env, location);
-    if (!jloc) return;
-    (*env)->CallVoidMethod(env, ctx->callback_obj, ctx->on_video_play, jloc, (jfloat)start_position);
-    (*env)->DeleteLocalRef(env, jloc);
-    _clear_exception(env);
+    jstring jloc = (env && location) ? _new_utf8_string(env, location) : NULL;
+    if (jloc) {
+        (*env)->CallVoidMethod(env, ctx->callback_obj, ctx->on_video_play, jloc,
+                               (jfloat)start_position, (jlong)id);
+        (*env)->DeleteLocalRef(env, jloc);
+        if (!(*env)->ExceptionCheck(env)) return;
+        _clear_exception(env);
+    }
+    litecast_trace("callback.video-play.failed");
+    android_callbacks_update_playback_info(ctx, 0, -1, 0, 0, id);
 }
 
 /* self-driven senders (macOS) latch their scrubber timeline at /play; hold the response
    until the player reports ready so that read must carry the real duration */
-static void _video_wait_ready(void *cls) {
+static void _video_wait_ready(void *cls, uint64_t id, bool (*has_input)(void *), void *server) {
     android_callback_ctx_t *ctx = (android_callback_ctx_t *)cls;
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    ts.tv_sec += 10; // hold for max 10s
+    int64_t start = playback_now_ms();
     litecast_trace("callback.wait-player");
     pthread_mutex_lock(&ctx->playback_info_lock);
-    while (!ctx->play_ready && !ctx->play_stopping) {
-        int rc = pthread_cond_timedwait(&ctx->play_ready_cond, &ctx->playback_info_lock, &ts);
-        if (rc != 0 && rc != EINTR) break;
-    }
+    const char *result = playback_wait_until(&ctx->wait, &ctx->playback_info_lock, id,
+                                              start + 10000, has_input, server);
     pthread_mutex_unlock(&ctx->playback_info_lock);
+    char stage[112];
+    snprintf(stage, sizeof(stage), "callback.wait-player.done playId=%llu result=%s elapsed_ms=%lld",
+             (unsigned long long)id, result, (long long)(playback_now_ms() - start));
+    litecast_trace(stage);
 }
 
 static void _video_scrub(void *cls, const float position) {
@@ -421,10 +503,11 @@ static void _video_rate(void *cls, const float rate) {
 
 static void _video_stop(void *cls) {
     android_callback_ctx_t *ctx = (android_callback_ctx_t *)cls;
-    android_callbacks_update_playback_info(ctx, 0.0, -1.0, 0.0f, 0);
+    uint64_t id = _cancel_play(ctx);
+    if (!id) return;
     JNIEnv *env = _get_env(ctx);
     if (!env) return;
-    (*env)->CallVoidMethod(env, ctx->callback_obj, ctx->on_video_stop);
+    (*env)->CallVoidMethod(env, ctx->callback_obj, ctx->on_video_stop, (jlong)id);
 }
 
 /* httpd thread: reads the kotlin-pushed snapshot, never calls into the player */
@@ -488,8 +571,10 @@ void android_callbacks_fill(raop_callbacks_t *cbs, android_callback_ctx_t *ctx) 
     cbs->audio_get_format = _audio_get_format;
     cbs->video_report_size = _video_report_size;
     cbs->mirror_video_running = _mirror_video_running;
+    cbs->mirror_error = _mirror_error;
     cbs->display_pin = _display_pin;
     cbs->video_set_codec = _video_set_codec;
+    cbs->on_video_prepare = _video_prepare;
     cbs->on_video_play = _video_play;
     cbs->on_video_wait_ready = _video_wait_ready;
     cbs->on_video_scrub = _video_scrub;

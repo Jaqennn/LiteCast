@@ -219,9 +219,7 @@ private fun HomeScreen(svc: AirPlayService?, onSettings: () -> Unit, onFeedback:
     val airplayDiscovery = svc?.discoveryState.collectOr(AirPlayDiscoveryState.STOPPED)
     val dlnaStatus = svc?.dlnaStatus.collectOr(DlnaRenderer.Status.STOPPED)
     val dlnaEnabled by remember { prefs.observe { getBoolean(LiteCast.PREF_DLNA_ENABLED, true) } }.collectAsState(true)
-    val mirroring = svc?.mirroringActive.collectOr(false)
-    val video = svc?.videoPlaybackActive.collectOr(false)
-    val music = svc?.audioOnly.collectOr(false)
+    val castMode = svc.collectCastMode()
     val network = receiverNetwork(svc)
     val canPopUp by produceState(canDrawOverlays(context)) {
         while (true) { value = canDrawOverlays(context); delay(1000) }
@@ -238,13 +236,15 @@ private fun HomeScreen(svc: AirPlayService?, onSettings: () -> Unit, onFeedback:
             ip = network.ip,
             networkType = network.type,
             canPopUp = canPopUp,
-            sessionActive = mirroring || video || music,
+            sessionActive = castMode.canReturn,
             receiverPaused = svc != null && serverState == AirPlayService.ServerState.STOPPED,
             packageName = context.packageName,
         ),
         onRename = { renaming = true },
         onSettings = onSettings,
-        onBackToCast = { context.startActivity(LiteCast.playerIntent(context)) },
+        onBackToCast = {
+            if (svc?.currentCastMode()?.canReturn == true) context.startActivity(LiteCast.playerIntent(context))
+        },
         onStartReceiver = { svc?.startServer() },
         onAllowPopUp = { openOverlaySettings(context) },
         onFeedback = onFeedback,

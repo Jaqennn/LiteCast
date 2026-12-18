@@ -5,6 +5,7 @@
 #include <pthread.h>
 #include "raop.h"
 #include "audio_engine.h"
+#include "playback_wait.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -22,6 +23,7 @@ typedef struct {
     jmethodID on_audio_teardown;
     jmethodID on_conn_init;
     jmethodID on_conn_destroy;
+    jmethodID on_sender_replaced;
     jmethodID on_conn_reset;
     jmethodID on_display_pin;
     jmethodID on_metadata;
@@ -29,6 +31,8 @@ typedef struct {
     jmethodID on_progress;
     jmethodID on_dacp_id;
     jmethodID on_mirror_running;
+    jmethodID on_mirror_error;
+    jmethodID on_video_preparing;
     jmethodID on_video_play;
     jmethodID on_video_scrub;
     jmethodID on_video_rate;
@@ -46,9 +50,7 @@ typedef struct {
     int playback_ready;
     /* holds the /play response until the player is ready, so self-driven senders (macOS)
        establish their timeline after the real duration is known, not at duration 0 */
-    pthread_cond_t play_ready_cond;
-    int play_ready;
-    int play_stopping;
+    playback_wait_t wait;
     AudioEngine *audio_engine;
 } android_callback_ctx_t;
 
@@ -56,7 +58,8 @@ void android_callbacks_init(android_callback_ctx_t *ctx, JNIEnv *env, jobject ca
 void android_callbacks_destroy(android_callback_ctx_t *ctx, JNIEnv *env);
 void android_callbacks_fill(raop_callbacks_t *cbs, android_callback_ctx_t *ctx);
 void android_callbacks_update_playback_info(android_callback_ctx_t *ctx, double position,
-                                             double duration, float rate, int ready);
+                                             double duration, float rate, int ready, uint64_t play_id);
+void android_callbacks_cancel_play(android_callback_ctx_t *ctx);
 void android_callbacks_stop_wait(android_callback_ctx_t *ctx);
 
 #ifdef __cplusplus
