@@ -1,13 +1,17 @@
 package io.github.litecast.tv
 
+import android.graphics.SurfaceTexture
 import android.opengl.EGL14
 import android.opengl.EGLSurface
 import android.os.Handler
 import android.os.Looper
+import android.view.Surface
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.media3.common.PlaybackException
+import io.github.jqssun.airplay.R
+import io.github.jqssun.airplay.renderer.PlaybackSnapshot
 import io.github.jqssun.airplay.service.CastMode
 import io.github.jqssun.airplay.service.Preparation
 import io.github.litecast.dlna.AvTransport
@@ -81,11 +85,11 @@ class PlayerSessionLifecycleTest {
         val service = controller.get()
         try {
             service.onDisplayPin("1234")
-            service.onPlayerResumed()
+            service.onPlayerResumed(player)
             shadowOf(android.os.Looper.getMainLooper()).idle()
             assertNull(shadowOf(app).nextStartedActivity)
 
-            service.onPlayerPaused()
+            service.onPlayerPaused(player)
             service.onDisplayPin("5678")
             shadowOf(android.os.Looper.getMainLooper()).idle()
             assertEquals(PlayerActivity::class.java.name, shadowOf(app).nextStartedActivity.component?.className)
@@ -146,6 +150,37 @@ class PlayerSessionLifecycleTest {
         }
     }
 
+    private val player = Any()
+
+    private fun AirPlayService.bindDisplay(): Surface {
+        val surface = Surface(SurfaceTexture(1))
+        setVideoSurface(surface)
+        onPlayerSurfaceReady()
+        return surface
+    }
+
+    private fun AirPlayService.unbindDisplay(surface: Surface) {
+        clearVideoSurface(surface)
+        onPlayerSurfaceDestroyed()
+        surface.release()
+    }
+
+    private fun AirPlayService.hardware() = ReflectionHelpers.getField<ExecutorService>(this, "_hardwareExecutor")
+
+    // Keep player construction off the main queue until the test has replaced/stopped the URL.
+    private fun AirPlayService.withQueuedVideo(block: () -> Unit) {
+        val release = CountDownLatch(1)
+        val executor = hardware()
+        executor.execute { release.await(10, TimeUnit.SECONDS) }
+        try {
+            block()
+        } finally {
+            release.countDown()
+            executor.submit {}.get(5, TimeUnit.SECONDS)
+            main.idle()
+        }
+    }
+
     private val main get() = shadowOf(Looper.getMainLooper())
 
     private fun withSender(test: AirPlayService.() -> Unit) {
@@ -165,7 +200,7 @@ class PlayerSessionLifecycleTest {
     fun audioSetupWithoutATrackDoesNotOpenAnEmptyPlayerOrHideVideoPolls() = withSender {
         val app = shadowOf(RuntimeEnvironment.getApplication())
         assertTrue(canFinishIdle())
-        onAudioFormat(2, 352, usingScreen = false)
+        onAudioFormat(2, 352, usingScreen = false, audioId = 1)
         main.idleFor(5, TimeUnit.SECONDS)
         assertTrue(audioOnly.value)
         assertEquals(CastMode.IDLE, currentCastMode())
@@ -187,7 +222,7 @@ class PlayerSessionLifecycleTest {
         assertEquals(CastMode.MUSIC, currentCastMode())
         assertTrue(currentCastMode().canReturn)
         assertEquals(PlayerActivity::class.java.name, app.nextStartedActivity.component?.className)
-        onPlayerPaused()
+        onPlayerPaused(player)
         onProgress(0, 44100, 132300)
         main.idle()
         assertNull("Background music must not relaunch on progress", app.nextStartedActivity)
@@ -198,7 +233,7 @@ class PlayerSessionLifecycleTest {
 
     @Test
     fun screenAudioBeforeDelayedMirrorSurvivesIdleAndActivityReentry() = withSender {
-        onAudioFormat(8, 480, usingScreen = true)
+        onAudioFormat(8, 480, usingScreen = true, audioId = 1)
         main.idleFor(5, TimeUnit.SECONDS)
         assertEquals(CastMode.PREPARING, currentCastMode())
         assertEquals(0L, mirrorSessionId.value)
@@ -206,10 +241,10 @@ class PlayerSessionLifecycleTest {
         assertFalse(audioOnly.value)
         onMirrorRunning(true, 11)
         main.idle()
-        assertEquals(8 to 480, ReflectionHelpers.getField<Pair<Int, Int>>(this, "_pendingMirrorAudio"))
-        onAudioFormat(8, 480, usingScreen = false)
-        onPlayerPaused()
-        onPlayerResumed()
+        assertEquals(11L, mirrorSessionId.value)
+        onAudioFormat(8, 480, usingScreen = false, audioId = 1)
+        onPlayerPaused(player)
+        onPlayerResumed(player)
         main.idleFor(6, TimeUnit.SECONDS)
         assertEquals(Preparation.MIRROR_FRAME, preparation.value)
         assertEquals(CastMode.MIRROR, currentCastMode())
@@ -225,16 +260,31 @@ class PlayerSessionLifecycleTest {
     }
 
     @Test
-    fun repeatedAudioAndRebindingDoNotPostponeFailedNegotiationOrFirstFrameForever() = withSender {
+    fun screenNegotiationExpiresButMirrorNeedsAnUninterruptedForegroundDisplay() = withSender {
         repeat(3) {
-            onAudioFormat(8, 480, true)
-            onPlayerResumed()
+            onAudioFormat(8, 480, true, audioId = 1)
+            onPlayerResumed(player)
             main.idleFor(4, TimeUnit.SECONDS)
         }
         assertEquals(CastMode.ERROR, currentCastMode())
         assertFalse(currentCastMode().canReturn)
         onMirrorRunning(true, 13)
+        onPlayerWindowFocusChanged(player, true)
+        main.idleFor(30, TimeUnit.SECONDS)
+        assertEquals(13L, mirrorSessionId.value)
+        val surface = bindDisplay()
+        main.idleFor(12, TimeUnit.SECONDS)
+        onPlayerPaused(player)
+        main.idleFor(30, TimeUnit.SECONDS)
+        assertEquals(13L, mirrorSessionId.value)
+        onPlayerResumed(player)
+        main.idleFor(10, TimeUnit.SECONDS)
+        unbindDisplay(surface)
+        main.idleFor(30, TimeUnit.SECONDS)
+        assertEquals(13L, mirrorSessionId.value)
+        val replacement = bindDisplay()
         main.idleFor(Preparation.MIRROR_FRAME.timeoutMs, TimeUnit.MILLISECONDS)
+        unbindDisplay(replacement)
         assertEquals(0L, mirrorSessionId.value)
         assertEquals(CastMode.ERROR, currentCastMode())
         main.idleFor(5, TimeUnit.SECONDS)
@@ -252,7 +302,7 @@ class PlayerSessionLifecycleTest {
         main.idleFor(6, TimeUnit.SECONDS)
         assertEquals(CastMode.PREPARING, currentCastMode())
         assertEquals(0L, mirrorSessionId.value)
-        onAudioFormat(2, 352, false)
+        onAudioFormat(2, 352, false, audioId = 1)
         onMirrorRunning(false, 20)
         main.idle()
         assertEquals(Preparation.HLS, preparation.value)
@@ -279,12 +329,12 @@ class PlayerSessionLifecycleTest {
         onMirrorRunning(true, 31)
         main.idle()
         onVideoPlay("http://localhost/movie.mov?token=secret", 0f, 32)
-        onAudioFormat(2, 352, false)
+        onAudioFormat(2, 352, false, audioId = 1)
         onMirrorRunning(false, 31)
         // Run before posted Exo construction. No test sends a request or needs a real codec.
         Handler(Looper.getMainLooper()).post {
             assertEquals(CastMode.VIDEO, currentCastMode())
-            assertEquals(Preparation.URL_FRAME, preparation.value)
+            assertEquals(Preparation.NONE, preparation.value)
             assertTrue(airPlayVideoPlayer.onError!!.invoke(
                 PlaybackException("secret", null, PlaybackException.ERROR_CODE_DECODER_INIT_FAILED)
             ))
@@ -356,9 +406,9 @@ class PlayerSessionLifecycleTest {
 
     @Test
     fun retryWhileErrorCardIsVisibleReusesFocusButWaitsForANewGate() = withSender {
-        onPlayerResumed()
-        onPlayerWindowFocusChanged(true)
-        onPlayerSurfaceReady()
+        onPlayerResumed(player)
+        onPlayerWindowFocusChanged(player, true)
+        val old = bindDisplay()
         onMirrorRunning(true, 61)
         main.idleFor(400, TimeUnit.MILLISECONDS)
         onMirrorRunning(true, 62)
@@ -367,11 +417,12 @@ class PlayerSessionLifecycleTest {
         videoRenderer.recoveryFailedCallback!!.invoke(62)
         main.idle()
         assertEquals(CastMode.ERROR, currentCastMode())
-        onPlayerSurfaceDestroyed()
+        unbindDisplay(old)
         onMirrorRunning(true, 63)
         main.idle()
-        onPlayerSurfaceReady()
+        val replacement = bindDisplay()
         main.idleFor(550, TimeUnit.MILLISECONDS)
+        unbindDisplay(replacement)
         assertTrue(ReflectionHelpers.getField<Boolean>(this, "_mirrorGateOpened"))
         assertEquals(63L, mirrorSessionId.value)
         assertNull(airPlayFailure.value)
@@ -379,14 +430,14 @@ class PlayerSessionLifecycleTest {
 
     @Test
     fun handoffWithoutZeroConnectionsCannotCarryMetadataOrPendingUrlIntoNextCast() = withSender {
-        onAudioFormat(2, 352, false)
+        onAudioFormat(2, 352, false, audioId = 1)
         onProgress(0, 44100, 88200)
         main.idle()
         assertEquals(CastMode.MUSIC, currentCastMode())
         onConnectionInit()
         onSenderReplaced()
         onConnectionDestroy()
-        onAudioFormat(2, 352, false)
+        onAudioFormat(2, 352, false, audioId = 1)
         main.idle()
         assertEquals(1, connectionCount.value)
         assertTrue(canFinishIdle())
@@ -425,39 +476,239 @@ class PlayerSessionLifecycleTest {
     }
 
     @Test
-    fun urlFirstFrameHasAHardDeadlineEvenIfTheDecoderIsStillBeingReleased() = withSender {
-        // Hold the hardware queue so neither simulated URL can start a network request.
-        val release = CountDownLatch(1)
-        val executor = ReflectionHelpers.getField<ExecutorService>(this, "_hardwareExecutor")
-        executor.execute { release.await(10, TimeUnit.SECONDS) }
-        try {
+    fun urlWithoutSurfaceOrWithSlowBufferingOnlyShowsANonFatalWarning() = withSender {
+        withQueuedVideo {
             onVideoPlay("http://localhost/album.mov", 0f, 81)
-            main.idleFor(5, TimeUnit.SECONDS)
-            assertEquals(CastMode.VIDEO, currentCastMode())
-            assertFalse(canFinishIdle())
-            onPlayerPaused()
-            onPlayerResumed()
-            onVideoSessionPoll()
-            main.idleFor(20, TimeUnit.SECONDS)
-            assertEquals(CastMode.ERROR, currentCastMode())
-            assertFalse(videoPlaybackActive.value)
-
-            onVideoPlay("http://localhost/app.mp4", 0f, 82)
-            main.idle()
-            airPlayVideoPlayer.onFirstFrame!!.invoke()
-            onVideoStop(81)
             main.idleFor(30, TimeUnit.SECONDS)
             assertEquals(CastMode.VIDEO, currentCastMode())
-            assertEquals(Preparation.NONE, preparation.value)
-            onVideoStop(82)
+            assertFalse(canFinishIdle())
+            assertEquals(getString(R.string.lc_error_slow_start), videoError.value)
+            assertFalse(videoErrorFatal.value)
+            assertNull(airPlayFailure.value)
+
+            onPlayerResumed(player)
+            val surface = Surface(SurfaceTexture(2))
+            setVideoPlaybackSurface(surface)
+            val buffering = PlaybackSnapshot(0f, 0f, 0f, false, true, buffering = true)
+            airPlayVideoPlayer.onPlaybackInfo!!.invoke(buffering)
+            main.idleFor(35, TimeUnit.SECONDS)
+            assertTrue(videoPlaybackActive.value)
+            assertFalse(videoErrorFatal.value)
+            // Ready and audibly advancing without a rendered video frame.
+            airPlayVideoPlayer.onPlaybackInfo!!.invoke(buffering.copy(
+                position = 1f, duration = 180f, rate = 1f, ready = true, playerReady = true, buffering = false,
+            ))
+            main.idleFor(30, TimeUnit.SECONDS)
+            assertNull(videoError.value)
+            assertEquals(1000L, videoPlaybackInfo.value.positionMs)
+            assertTrue(videoPlaybackActive.value)
+            clearVideoPlaybackSurface(surface)
+            surface.release()
+            onVideoStop(81)
             main.idle()
             assertTrue(canFinishIdle())
-        } finally {
-            release.countDown()
-            executor.submit {}.get(5, TimeUnit.SECONDS)
         }
-        main.idle()
         assertTrue(Diagnostics.airPlayEvents.value.none { "exo.init" in it })
+    }
+
+    @Test
+    fun urlToMirrorKeepsScreenAudioUntilTheDisplayGateOpens() = withSender {
+        withQueuedVideo {
+            onVideoPlay("http://localhost/movie", 0f, 81)
+            main.idle()
+            onAudioFormat(8, 480, usingScreen = true, audioId = 82)
+            main.idle()
+            assertEquals(CastMode.VIDEO, currentCastMode())
+            onMirrorRunning(true, 83)
+            main.idleFor(30, TimeUnit.SECONDS)
+            assertEquals(CastMode.MIRROR, currentCastMode())
+            assertNull(airPlayFailure.value)
+        }
+        assertEquals("", audioRenderer.codecLabel)
+        onPlayerResumed(player)
+        onPlayerWindowFocusChanged(player, true)
+        val surface = bindDisplay()
+        main.idleFor(550, TimeUnit.MILLISECONDS)
+        hardware().submit {}.get(5, TimeUnit.SECONDS)
+        assertEquals("AAC-ELD", audioRenderer.codecLabel)
+        assertFalse(audioOnly.value)
+        videoRenderer.firstFrameCallback!!.invoke(83)
+        main.idleFor(30, TimeUnit.SECONDS)
+        assertEquals(CastMode.MIRROR, currentCastMode())
+        unbindDisplay(surface)
+    }
+
+    @Test
+    fun urlYieldsToRealStandaloneAudioWithoutStopButNotToSilentOrRetiredSetup() = withSender {
+        withQueuedVideo {
+            onVideoPlay("http://localhost/movie", 0f, 81)
+            main.idle()
+            onAudioFormat(2, 352, false, audioId = 82)
+            onAudioFormat(4, 1024, false, audioId = 83)
+            onAudioDataStarted(82)
+            main.idle()
+            assertEquals(CastMode.VIDEO, currentCastMode())
+            assertFalse(audioOnly.value)
+            onAudioDataStarted(83)
+            main.idle()
+            assertFalse(videoPlaybackActive.value)
+            assertEquals(CastMode.MUSIC, currentCastMode())
+            assertTrue(currentCastMode().canReturn)
+            onVideoStop(81)
+        }
+        assertEquals("AAC-LC", audioRenderer.codecLabel)
+        onAudioTeardown()
+        onAudioDataStarted(83)
+        main.idle()
+        assertTrue(canFinishIdle())
+    }
+
+    @Test
+    fun onlyMatchingStandaloneMediaSupersedesAnUnfinishedScreenSetup() = withSender {
+        onAudioFormat(8, 480, true, audioId = 84)
+        onAudioFormat(2, 352, false, audioId = 85)
+        onAudioDataStarted(84)
+        main.idle()
+        assertEquals(Preparation.SCREEN, preparation.value)
+        onAudioDataStarted(85)
+        main.idleFor(Preparation.SCREEN.timeoutMs, TimeUnit.MILLISECONDS)
+        assertEquals(Preparation.NONE, preparation.value)
+        assertNull(airPlayFailure.value)
+        assertEquals(CastMode.MUSIC, currentCastMode())
+        hardware().submit {}.get(5, TimeUnit.SECONDS)
+        assertEquals("ALAC", audioRenderer.codecLabel)
+    }
+
+    @Test
+    fun liveAirPlayAudioTakesOverDlnaOnlyOnFirstMediaPayload() = withSender {
+        val host = ReflectionHelpers.getField<AvTransport.Host>(this, "_dlnaHost")
+        host.dlnaLoad("http://localhost/movie.mp4", "test", "video/mp4", true)
+        onAudioFormat(2, 352, usingScreen = false, audioId = 88)
+        Handler(Looper.getMainLooper()).post {
+            assertEquals(AirPlayService.VideoSource.DLNA, videoSource.value)
+            assertTrue(videoPlaybackActive.value)
+            assertFalse(audioOnly.value)
+            assertEquals("", audioRenderer.codecLabel)
+        }
+        onAudioDataStarted(88)
+        main.idle()
+        hardware().submit {}.get(5, TimeUnit.SECONDS)
+        assertEquals("ALAC", audioRenderer.codecLabel)
+        assertFalse(videoPlaybackActive.value)
+        assertTrue(trackInfo.value.title.isEmpty())
+        assertEquals(0L, durationMs.value)
+        assertEquals(CastMode.MUSIC, currentCastMode())
+        assertTrue(currentCastMode().canReturn)
+        assertFalse(canFinishIdle())
+        onAudioTeardown()
+        onAudioFormat(2, 352, usingScreen = false, audioId = 89)
+        main.idle()
+        assertTrue(canFinishIdle())
+        assertFalse(currentCastMode().canReturn)
+    }
+
+    @Test
+    fun pendingVisualAnnouncementsPreventIdleFinishUntilAppliedOrRetired() = withSender {
+        assertTrue(canFinishIdle())
+        onAudioFormat(8, 480, true, audioId = 98)
+        assertFalse(canFinishIdle())
+        onAudioTeardown()
+        main.idle()
+        assertTrue(canFinishIdle())
+        onAudioFormat(2, 352, false, audioId = 99)
+        main.idle()
+        assertTrue(canFinishIdle())
+        onAudioDataStarted(99)
+        assertFalse(canFinishIdle())
+        onAudioTeardown()
+        main.idle()
+        assertTrue(canFinishIdle())
+        onMirrorRunning(true, 100)
+        assertEquals(CastMode.IDLE, currentCastMode())
+        assertFalse(canFinishIdle())
+        main.idle()
+        onMirrorRunning(false, 100)
+        main.idle()
+        assertTrue(canFinishIdle())
+        onVideoPreparing(101)
+        assertFalse(canFinishIdle())
+        onVideoStop(101)
+        main.idle()
+        assertTrue(canFinishIdle())
+        onVideoPlay("http://localhost/movie", 0f, 102)
+        assertFalse(canFinishIdle())
+        onConnectionDestroy()
+        main.idle()
+        assertTrue(canFinishIdle())
+    }
+
+    @Test
+    fun oldActivityPauseFocusLossAndStopCannotCloseTheNewPlayersGate() = withSender {
+        val old = Any()
+        onPlayerResumed(old)
+        onPlayerWindowFocusChanged(old, true)
+        onPlayerResumed(player)
+        onPlayerWindowFocusChanged(player, true)
+        onPlayerPaused(old)
+        onPlayerWindowFocusChanged(old, false)
+        onPlayerStopped(old)
+        assertTrue(isCurrentPlayer(player))
+        assertFalse(isCurrentPlayer(old))
+        onMirrorRunning(true, 103)
+        val surface = bindDisplay()
+        main.idleFor(550, TimeUnit.MILLISECONDS)
+        assertTrue(ReflectionHelpers.getField<Boolean>(this, "_mirrorGateOpened"))
+        unbindDisplay(surface)
+    }
+
+    @Test
+    @Config(sdk = [31, 34])
+    fun stoppingReplacedActivityLeavesHlsPreparationToTheForegroundInstance() = withSender {
+        onVideoPreparing(105)
+        main.idle()
+        // Exercise PlayerActivity's actual pause/stop and release path. Both instances
+        // have bound the same video sequence, so a session-id-only check would fail.
+        fun openPlayer() = Robolectric.buildActivity(PlayerActivity::class.java).create().start().resume().also {
+            val binding = ReflectionHelpers.getField<ServiceBinding>(it.get(), "binding")
+            binding.service.value = this
+            binding.onConnected!!.invoke(this)
+            it.get().onWindowFocusChanged(true)
+        }
+        val old = openPlayer()
+        old.pause()
+        val current = openPlayer()
+        old.stop().destroy()
+        assertEquals(Preparation.HLS, preparation.value)
+        assertTrue(ReflectionHelpers.getField<Boolean>(this, "_playerResumed"))
+        assertTrue(ReflectionHelpers.getField<Boolean>(this, "_playerWindowFocused"))
+        current.pause().stop().destroy()
+        assertEquals(Preparation.NONE, preparation.value)
+        assertNull(ReflectionHelpers.getField<Runnable?>(this, "_prepareTimeout"))
+        assertTrue(canFinishIdle())
+    }
+
+    @Test
+    fun leavingScreenAndHlsPreparationCancelsTimersAndLatePlaylist() = withSender {
+        onAudioFormat(8, 480, usingScreen = true, audioId = 101)
+        main.idle()
+        assertTrue(preparingVisualSession())
+        releaseVisualSessionSync(reason = "pause_screen_off")
+        assertNull(ReflectionHelpers.getField<Runnable?>(this, "_prepareTimeout"))
+        assertEquals(Preparation.NONE, preparation.value)
+        main.idleFor(Preparation.SCREEN.timeoutMs, TimeUnit.MILLISECONDS)
+        assertTrue(canFinishIdle())
+        assertNull(airPlayFailure.value)
+
+        onVideoPreparing(102)
+        main.idle()
+        assertTrue(preparingVisualSession())
+        releaseVisualSessionSync(reason = "user_leave")
+        assertNull(ReflectionHelpers.getField<Runnable?>(this, "_prepareTimeout"))
+        onVideoPlay("http://localhost/delayed.m3u8", 0f, 102)
+        main.idleFor(Preparation.HLS.timeoutMs, TimeUnit.MILLISECONDS)
+        assertTrue(canFinishIdle())
+        assertFalse(videoPlaybackActive.value)
+        assertNull(airPlayFailure.value)
     }
 
     @Test
@@ -521,7 +772,7 @@ class PlayerIdleTimeoutTest {
             }
             compose.mainClock.advanceTimeBy(1_000)
             compose.onNodeWithTag("player-IDLE").assertIsDisplayed()
-            service.onAudioFormat(8, 480, true)
+            service.onAudioFormat(8, 480, true, audioId = 1)
             main.idle()
             compose.mainClock.advanceTimeBy(5_000)
             compose.onNodeWithTag("player-PREPARING").assertIsDisplayed()

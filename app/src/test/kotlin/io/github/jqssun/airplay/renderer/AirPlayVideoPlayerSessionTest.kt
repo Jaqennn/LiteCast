@@ -3,7 +3,12 @@ package io.github.jqssun.airplay.renderer
 
 import android.app.Application
 import android.os.Looper
+import androidx.media3.common.C
+import androidx.media3.common.Format
+import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
+import androidx.media3.common.TrackGroup
+import androidx.media3.common.Tracks
 import androidx.test.core.app.ApplicationProvider
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -21,6 +26,24 @@ import java.net.SocketTimeoutException
 @Config(sdk = [29], application = Application::class)
 @LooperMode(LooperMode.Mode.PAUSED)
 class AirPlayVideoPlayerSessionTest {
+    @Test
+    @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+    fun selectedAudioWithUnsupportedVideoCountsAsAudioOnly() {
+        fun group(mime: String, support: Int) = Tracks.Group(
+            TrackGroup(Format.Builder().setSampleMimeType(mime).build()),
+            false, intArrayOf(support), booleanArrayOf(support == C.FORMAT_HANDLED),
+        )
+        fun audioOnly(vararg groups: Tracks.Group) = AirPlayVideoPlayer.isAudioOnly(Tracks(groups.toList()))
+
+        val audio = group(MimeTypes.AUDIO_AAC, C.FORMAT_HANDLED)
+        val unsupportedVideo = group(MimeTypes.VIDEO_H265, C.FORMAT_UNSUPPORTED_SUBTYPE)
+        assertTrue(audioOnly(audio, unsupportedVideo))
+        assertFalse(audioOnly(audio, group(MimeTypes.VIDEO_H264, C.FORMAT_HANDLED)))
+        assertTrue(audioOnly(audio))
+        assertFalse(audioOnly(group(MimeTypes.AUDIO_AAC, C.FORMAT_UNSUPPORTED_SUBTYPE)))
+        assertFalse(audioOnly())
+    }
+
     @Test
     fun synchronousExitInvalidatesPendingPrepareAndQueuedStop() {
         val player = AirPlayVideoPlayer(ApplicationProvider.getApplicationContext())

@@ -33,20 +33,21 @@ int main(void) {
     assert(!playback_publish(&state, 1, false, true)); /* delayed teardown */
     assert(!playback_publish(&state, 1, true, false));
     assert(!strcmp("replaced", playback_wait_until(&state, &lock, 1, 0, has_input, NULL)));
-    assert(!strcmp("control_pending", playback_wait_until(&state, &lock, 2, 0, has_input, &state)));
+    assert(!strcmp("control_pending", playback_wait_until(&state, &lock, 2, playback_now_ns() + 1000000000,
+                                                            has_input, &state)));
     assert(playback_current(&state, 2)); /* pending control releases only the HTTP response */
-    int64_t deadline = playback_now_ms() + 30;
+    int64_t deadline = playback_now_ns() + 500000; /* sub-millisecond budget */
     assert(!strcmp("timeout", playback_wait_until(&state, &lock, 2, deadline, has_input, NULL)));
-    assert(playback_now_ms() >= deadline);
+    assert(playback_now_ns() >= deadline);
     assert(playback_publish(&state, 2, true, false));
     assert(!strcmp("ready", playback_wait_until(&state, &lock, 2, 0, has_input, NULL)));
 
     playback_begin(&state, 3);
     pthread_t worker;
     assert(!pthread_create(&worker, NULL, finish, NULL));
-    deadline = playback_now_ms() + 2000;
+    deadline = playback_now_ns() + 2000000000;
     assert(!strcmp("ended", playback_wait_until(&state, &lock, 3, deadline, has_input, NULL)));
-    assert(playback_now_ms() < deadline);
+    assert(playback_now_ns() < deadline);
     assert(!pthread_join(worker, NULL));
 
     state.stopping = true;

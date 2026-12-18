@@ -102,6 +102,7 @@ import kotlinx.coroutines.delay
  */
 class PlayerActivity : ComponentActivity() {
     private val binding = ServiceBinding(this)
+    private val playerOwner = Any()
     private val pin = mutableStateOf<String?>(null)
     private val pinCallback: (String?) -> Unit = { value -> runOnUiThread { pin.value = value } }
     private val surfaceVisible = mutableStateOf(true)
@@ -125,10 +126,8 @@ class PlayerActivity : ComponentActivity() {
             boundMirrorSessionId = sid
             boundVideoSeq = svc.videoPlaySeq.value
             if (lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
-                svc.onPlayerResumed()
-            }
-            if (hasWindowFocus()) {
-                svc.onPlayerWindowFocusChanged(true)
+                svc.onPlayerResumed(playerOwner)
+                svc.onPlayerWindowFocusChanged(playerOwner, hasWindowFocus())
             }
         }
         setContent {
@@ -176,13 +175,14 @@ class PlayerActivity : ComponentActivity() {
             val sid = svc.mirrorSessionId.value
             boundMirrorSessionId = sid
             boundVideoSeq = svc.videoPlaySeq.value
-            svc.onPlayerResumed()
+            svc.onPlayerResumed(playerOwner)
+            svc.onPlayerWindowFocusChanged(playerOwner, hasWindowFocus())
         }
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
-        binding.service.value?.onPlayerWindowFocusChanged(hasFocus)
+        binding.service.value?.onPlayerWindowFocusChanged(playerOwner, hasFocus)
     }
 
     override fun onUserLeaveHint() {
@@ -207,7 +207,7 @@ class PlayerActivity : ComponentActivity() {
                 "changingConfig=$isChangingConfigurations interactive=$interactive " +
                 "sid=$boundMirrorSessionId action=$action"
         )
-        binding.service.value?.onPlayerPaused()
+        binding.service.value?.onPlayerPaused(playerOwner)
         if (releaseNow) {
             releaseVisualSessionIfNeeded(reason = if (isFinishing) "pause_finishing" else "pause_screen_off")
         }
@@ -219,7 +219,7 @@ class PlayerActivity : ComponentActivity() {
             releaseVisualSessionIfNeeded(reason = "stop")
         }
         binding.service.value?.let {
-            it.onPlayerStopped()
+            it.onPlayerStopped(playerOwner)
             if (it.pinCallback === pinCallback) it.pinCallback = null
         }
         binding.unbind()
@@ -240,7 +240,7 @@ class PlayerActivity : ComponentActivity() {
         Diagnostics.appendAirPlay("player.finish isFinishing=$isFinishing reason=$reason sid=$boundMirrorSessionId")
         binding.service.value?.let {
             // A new cast can arrive before Android delivers the final onPause.
-            it.onPlayerPaused()
+            it.onPlayerPaused(playerOwner)
             it.traceStage("player.finish")
         }
         if (!isFinishing) finish()
@@ -249,13 +249,15 @@ class PlayerActivity : ComponentActivity() {
     private fun releaseVisualSessionIfNeeded(reason: String) {
         if (visualReleased) return
         val svc = binding.service.value ?: return
+        if (!svc.isCurrentPlayer(playerOwner)) return
         // Pure AirPlay MUSIC is allowed to continue in the background until permanent AUDIOFOCUS_LOSS.
         val activeSid = svc.mirrorSessionId.value
         val expectedSid = boundMirrorSessionId.takeIf { it != 0L }
         val mirrorOwned = svc.mirroringActive.value && activeSid == expectedSid
         val videoActive = svc.videoPlaybackActive.value && svc.videoPlaySeq.value == boundVideoSeq
         if (svc.videoPlaybackActive.value && !videoActive) return
-        if (!mirrorOwned && !videoActive) return
+        val preparing = svc.preparingVisualSession() && svc.videoPlaySeq.value == boundVideoSeq
+        if (!mirrorOwned && !videoActive && !preparing) return
         visualReleased = true
         svc.releaseVisualSessionSync(
             expectedMirrorSessionId = if (mirrorOwned) expectedSid else null,
@@ -335,10 +337,11 @@ private fun PlayerSession(
     LaunchedEffect(mode, svc, sid, seq) {
         if (mode != Mode.IDLE || svc == null) return@LaunchedEffect
         delay(if (SystemClock.elapsedRealtime() - openedAt < 4000) 4000 else 1500)
-        if (svc.canFinishIdle()) {
-            Diagnostics.appendAirPlay("player.idle_timeout ${svc.sessionSummary()}")
-            onFinish("idle_timeout")
-        }
+        // A queued announcement may be retired before Compose observes a mode change.
+        // A real cast changes the key and cancels this effect.
+        while (!svc.canFinishIdle()) delay(250)
+        Diagnostics.appendAirPlay("player.idle_timeout ${svc.sessionSummary()}")
+        onFinish("idle_timeout")
     }
 
     Box(Modifier.fillMaxSize().background(Color.Black).testTag("player-${mode.name}"), contentAlignment = Alignment.Center) {
@@ -523,7 +526,7 @@ private fun VideoView(
 
         if (error != null) {
             ErrorCard(error, fatal = errorFatal)
-        } else if (info.buffering || svc.preparation.collectOr(Preparation.NONE) == Preparation.URL_FRAME) {
+        } else if (info.buffering) {
             CircularProgressIndicator(color = Tv.Accent, strokeWidth = 4.dp, modifier = Modifier.size(56.dp))
         }
 

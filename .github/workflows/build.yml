@@ -33,6 +33,9 @@ jobs:
           gcc -std=c11 -pthread -Wall -Wextra -Werror -Iapp/src/main/cpp app/src/main/cpp/tests/playback_wait_test.c -o /tmp/playback-wait-test
           /tmp/playback-wait-test
 
+      - name: Native AirPlay session regression
+        run: bash app/src/main/cpp/tests/run_airplay_session_test.sh
+
       - name: Native audio buffer regression
         run: |
           g++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -Iapp/src/main/cpp app/src/main/cpp/tests/timeline_flush_test.cpp -o /tmp/timeline-test

@@ -58,26 +58,32 @@ class VideoRenderer(ctx: Context) {
     private val surfaceLock = Object()
     private val gate = MirrorFrameGate()
     private var firstInputSessionId = 0L
-    // GL thread: never acquire the codec lock here (release joins this thread).
-    private val pipeline = VideoPipeline(
-        onFirstDisplay = { sid ->
-            if (!teardownRequested && sid == activeSessionId) {
-                stageCallback?.invoke("video.first-display")
-                diagnosticCallback?.invoke("video.first-display sid=$sid")
-                firstFrameCallback?.invoke(sid)
-            }
-        },
-        onDisplayFailure = { sid, error ->
-            if (!teardownRequested && sid == activeSessionId) {
-                diagnosticCallback?.invoke("video.display.error sid=$sid cause=${error.javaClass.simpleName}")
-                recoveryFailedCallback?.invoke(sid)
-            }
-        },
-    )
     private val retryExecutor = java.util.concurrent.ScheduledThreadPoolExecutor(1).apply {
         setKeepAliveTime(5, java.util.concurrent.TimeUnit.SECONDS)
         allowCoreThreadTimeOut(true)
     }
+    // GL thread: never acquire the codec lock here (release joins this thread).
+    private val pipeline = VideoPipeline(
+        onFirstDisplay = { sid ->
+            if (!teardownRequested && sid == activeSessionId) {
+                firstFrameCallback?.invoke(sid)
+                // Both diagnostics and stage tracing can sync a file to disk.
+                retryExecutor.execute {
+                    if (!teardownRequested && sid == activeSessionId) {
+                        stageCallback?.invoke("video.first-display")
+                        diagnosticCallback?.invoke("video.first-display sid=$sid")
+                    }
+                }
+            }
+        },
+        onDisplayError = { sid, cause ->
+            retryExecutor.execute {
+                if (!teardownRequested && sid == activeSessionId) {
+                    diagnosticCallback?.invoke("video.display.error sid=$sid cause=$cause")
+                }
+            }
+        },
+    )
     private val implicitSessionSeq = AtomicLong(0L)
     @Volatile private var activeSessionId = 0L
 

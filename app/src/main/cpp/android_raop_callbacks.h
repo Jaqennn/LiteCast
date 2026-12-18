@@ -17,6 +17,8 @@ typedef struct {
     raop_t *raop;
     jmethodID on_video_data;
     jmethodID on_audio_format;
+    jmethodID on_audio_data_started;
+    uint64_t pending_audio_id; /* atomically handed from SETUP to the RTP worker */
     jmethodID on_video_size;
     jmethodID on_client_volume;
     jmethodID on_client_volume_query;

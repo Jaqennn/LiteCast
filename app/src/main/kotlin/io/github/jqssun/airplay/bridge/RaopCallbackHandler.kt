@@ -2,7 +2,8 @@ package io.github.jqssun.airplay.bridge
 
 interface RaopCallbackHandler {
     fun onVideoData(data: ByteArray, ntpTimeNs: Long, isH265: Boolean, runId: Long)
-    fun onAudioFormat(ct: Int, spf: Int, usingScreen: Boolean)
+    fun onAudioFormat(ct: Int, spf: Int, usingScreen: Boolean, audioId: Long)
+    fun onAudioDataStarted(audioId: Long)
     fun onVideoSize(srcW: Float, srcH: Float, w: Float, h: Float, runId: Long)
     // airplay volume in dB: -30..0, -144 = mute
     fun onClientVolume(db: Float)

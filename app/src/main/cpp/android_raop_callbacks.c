@@ -85,6 +85,7 @@ void android_callbacks_init(android_callback_ctx_t *ctx, JNIEnv *env, jobject ca
     ctx->require_pin = 0;
     ctx->registered_count = 0;
     ctx->audio_engine = NULL;
+    ctx->pending_audio_id = 0;
     memset(ctx->registered_keys, 0, sizeof(ctx->registered_keys));
 
     pthread_mutex_init(&ctx->playback_info_lock, NULL);
@@ -97,7 +98,8 @@ void android_callbacks_init(android_callback_ctx_t *ctx, JNIEnv *env, jobject ca
 
     jclass cls = (*env)->GetObjectClass(env, callback_obj);
     ctx->on_video_data = (*env)->GetMethodID(env, cls, "onVideoData", "([BJZJ)V");
-    ctx->on_audio_format = (*env)->GetMethodID(env, cls, "onAudioFormat", "(IIZ)V");
+    ctx->on_audio_format = (*env)->GetMethodID(env, cls, "onAudioFormat", "(IIZJ)V");
+    ctx->on_audio_data_started = (*env)->GetMethodID(env, cls, "onAudioDataStarted", "(J)V");
     ctx->on_video_size = (*env)->GetMethodID(env, cls, "onVideoSize", "(FFFFJ)V");
     ctx->on_client_volume = (*env)->GetMethodID(env, cls, "onClientVolume", "(F)V");
     ctx->on_client_volume_query = (*env)->GetMethodID(env, cls, "onClientVolumeQuery", "()F");
@@ -179,7 +181,15 @@ void android_callbacks_stop_wait(android_callback_ctx_t *ctx) {
 
 static void _audio_process(void *cls, raop_ntp_t *ntp, audio_decode_struct *data) {
     android_callback_ctx_t *ctx = (android_callback_ctx_t *)cls;
-    if (!ctx->audio_engine || !data->data || data->data_len <= 0) return;
+    if (!ctx->audio_engine || !data || !data->data || data->data_len <= 0) return;
+    /* UxPlay has already discarded empty markers and format-only packets. Signal once,
+       even when output is still gated behind an existing URL or DLNA player. */
+    uint64_t id = __atomic_load_n(&ctx->pending_audio_id, __ATOMIC_ACQUIRE);
+    if (id && __atomic_compare_exchange_n(&ctx->pending_audio_id, &id, 0, false,
+                                          __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+        JNIEnv *env = _get_env(ctx);
+        if (env) (*env)->CallVoidMethod(env, ctx->callback_obj, ctx->on_audio_data_started, (jlong)id);
+    }
     audio_engine_decode(ctx->audio_engine, data->data, data->data_len,
                         (int)data->ct, (int64_t)data->ntp_time_local);
 }
@@ -247,8 +257,10 @@ static void _audio_get_format(void *cls, unsigned char *ct, unsigned short *spf,
     litecast_trace(stage);
     JNIEnv *env = _get_env(ctx);
     if (!env) return;
+    uint64_t id = _next_stream_id();
     (*env)->CallVoidMethod(env, ctx->callback_obj, ctx->on_audio_format,
-                           (jint)*ct, (jint)*spf, (jboolean)*usingScreen);
+                           (jint)*ct, (jint)*spf, (jboolean)*usingScreen, (jlong)id);
+    __atomic_store_n(&ctx->pending_audio_id, *usingScreen ? 0 : id, __ATOMIC_RELEASE);
 }
 
 static void _video_report_size(void *cls, float *w_src, float *h_src, float *w, float *h, uint64_t run_id) {
@@ -315,6 +327,7 @@ static void _audio_flush(void *cls) {
 
 static void _audio_stop_coverart_rendering(void *cls) {
     android_callback_ctx_t *ctx = (android_callback_ctx_t *)cls;
+    __atomic_store_n(&ctx->pending_audio_id, 0, __ATOMIC_RELEASE);
     LOGI("audio_teardown");
     JNIEnv *env = _get_env(ctx);
     if (!env) return;
@@ -475,15 +488,15 @@ static void _video_play(void *cls, const char *location, const float start_posit
    until the player reports ready so that read must carry the real duration */
 static void _video_wait_ready(void *cls, uint64_t id, bool (*has_input)(void *), void *server) {
     android_callback_ctx_t *ctx = (android_callback_ctx_t *)cls;
-    int64_t start = playback_now_ms();
+    int64_t start = playback_now_ns();
     litecast_trace("callback.wait-player");
     pthread_mutex_lock(&ctx->playback_info_lock);
     const char *result = playback_wait_until(&ctx->wait, &ctx->playback_info_lock, id,
-                                              start + 10000, has_input, server);
+                                              start + 10LL * 1000000000, has_input, server);
     pthread_mutex_unlock(&ctx->playback_info_lock);
     char stage[112];
     snprintf(stage, sizeof(stage), "callback.wait-player.done playId=%llu result=%s elapsed_ms=%lld",
-             (unsigned long long)id, result, (long long)(playback_now_ms() - start));
+             (unsigned long long)id, result, (long long)((playback_now_ns() - start) / 1000000));
     litecast_trace(stage);
 }
 

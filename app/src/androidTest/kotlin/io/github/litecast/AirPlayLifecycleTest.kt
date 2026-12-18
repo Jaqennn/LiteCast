@@ -70,7 +70,8 @@ class AirPlayLifecycleTest {
     // proxy method IDs differently across releases; proxies obscure this native test.
     private class Callbacks : RaopCallbackHandler, LogListener {
         override fun onVideoData(data: ByteArray, ntpTimeNs: Long, isH265: Boolean, runId: Long) {}
-        override fun onAudioFormat(ct: Int, spf: Int, usingScreen: Boolean) {}
+        override fun onAudioFormat(ct: Int, spf: Int, usingScreen: Boolean, audioId: Long) {}
+        override fun onAudioDataStarted(audioId: Long) {}
         override fun onVideoSize(srcW: Float, srcH: Float, w: Float, h: Float, runId: Long) {}
         override fun onClientVolume(db: Float) {}
         override fun onClientVolumeQuery(): Float = -20f

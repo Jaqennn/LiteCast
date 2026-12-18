@@ -6,7 +6,6 @@ import android.opengl.EGLSurface
 import android.opengl.GLES11Ext
 import android.opengl.GLES20
 import android.opengl.Matrix
-import android.os.SystemClock
 import android.util.Log
 import android.view.Surface
 import java.nio.ByteBuffer
@@ -17,7 +16,7 @@ import java.nio.FloatBuffer
 // gl thread blits it to any surface attached, so fullscreen toggles re-point display without restarting codec
 class VideoPipeline(
     private val onFirstDisplay: (Long) -> Unit,
-    private val onDisplayFailure: (Long, Exception) -> Unit,
+    private val onDisplayError: (Long, String) -> Unit,
 ) {
 
     private val lock = Object()
@@ -25,8 +24,6 @@ class VideoPipeline(
     @Volatile private var running = false
 
     private var egl: EglCore? = null
-    private var boundDisplay: Surface? = null
-    private var retriedDisplay = false
     private var window: EGLSurface = EGL14.EGL_NO_SURFACE
     private var winW = 0
     private var winH = 0
@@ -37,53 +34,42 @@ class VideoPipeline(
     private var aTex = 0
     private var uTexMatrix = 0
     private val texMatrix = FloatArray(16)
-    private var hasFrame = false
     @Volatile private var sessionId = 0L
-    private var displayed = false
+    private var latchedSession = 0L
+    private var displayedSession = 0L
+    private var errorSession = 0L
 
     private var surfaceTexture: SurfaceTexture? = null
     var inputSurface: Surface? = null; private set
 
-    @Volatile private var frameAvailable = false
+    private var pendingFrame = 0L
     private var pendingDisplay: Surface? = null
     private var displayDirty = false
     @Volatile private var videoW = 0
     @Volatile private var videoH = 0
 
-    // The old texture may still be bound while the next sender negotiates its first frame.
     fun discardSession() {
         sessionId = 0L
     }
 
-    fun start(sid: Long) {
-        // Reuse the texture for surface changes and decoder retries within one session.
-        // A queued buffer from another sender must never count as this sender's first frame.
-        if (sid != sessionId || !running) release()
-        synchronized(lock) {
-            if (running) return
-            check(thread?.isAlive != true) { "Previous EGL worker is still releasing" }
-            sessionId = sid
-            retriedDisplay = false
-            displayed = false
+    fun start(sid: Long) = synchronized(lock) {
+        if (!running) {
             running = true
             thread = Thread({ _loop() }, "VideoPipeline").also { it.start() }
-            if (!_awaitChange { inputSurface == null }) {
-                running = false
-                lock.notifyAll()
-                error("EGL input surface timeout")
+            while (inputSurface == null && running) lock.wait()
+        }
+        if (!running || sid == sessionId) return@synchronized
+        sessionId = sid
+        // Reuse the input Surface, but never credit a previous listener's queued
+        // callback or a repaint of its cached texture to the new sender.
+        surfaceTexture?.setOnFrameAvailableListener { source ->
+            synchronized(lock) {
+                if (source === surfaceTexture && sessionId == sid) {
+                    pendingFrame = sid
+                    lock.notifyAll()
+                }
             }
         }
-    }
-
-    // Vendor EGL can stall. Never let surfaceDestroyed wait indefinitely on the UI thread.
-    private inline fun _awaitChange(pending: () -> Boolean): Boolean {
-        val deadline = SystemClock.uptimeMillis() + SURFACE_WAIT_MS
-        while (running && pending()) {
-            val remaining = deadline - SystemClock.uptimeMillis()
-            if (remaining <= 0) return false
-            lock.wait(remaining)
-        }
-        return true
     }
 
     fun setDisplaySurface(surface: Surface?) = synchronized(lock) {
@@ -91,12 +77,13 @@ class VideoPipeline(
         displayDirty = true
         lock.notifyAll()
         // surfaceDestroyed requires detaching EGLSurface before returning so the native window isn't torn down mid-draw
-        if (surface == null && running && Thread.currentThread() !== thread) {
-            try {
-                if (!_awaitChange { displayDirty }) Log.w(TAG, "EGL detach timeout")
-            } catch (_: InterruptedException) {
-                Thread.currentThread().interrupt()
+        if (surface == null && Thread.currentThread() !== thread) {
+            // A concurrent release sets running=false before destroying the EGL window.
+            var interrupted = false
+            while (thread != null && displayDirty) {
+                try { lock.wait() } catch (_: InterruptedException) { interrupted = true }
             }
+            if (interrupted) Thread.currentThread().interrupt()
         }
     }
 
@@ -111,84 +98,67 @@ class VideoPipeline(
             running = false
             lock.notifyAll()
             thread
-        } ?: return
-        worker.join(SURFACE_WAIT_MS)
-        if (worker.isAlive) Log.w(TAG, "EGL release timeout") else thread = null
+        }
+        worker?.join()
     }
 
     private fun _loop() {
         try {
             egl = EglCore()
             _initGl()
-            _drawLoop()
-        } catch (e: Exception) {
-            Log.e(TAG, "GL pipeline failed", e)
-            // A missing input surface already goes through bounded decoder startup retries.
-            if (running && inputSurface != null) onDisplayFailure(sessionId, e)
-        } finally {
-            try {
-                _releaseGl()
-            } finally {
-                synchronized(lock) { running = false; lock.notifyAll() }
+            Matrix.setIdentityM(texMatrix, 0)
+            synchronized(lock) {
+                inputSurface = Surface(surfaceTexture)
+                if (pendingDisplay != null) displayDirty = true
+                lock.notifyAll()
             }
+        } catch (e: Exception) {
+            Log.e(TAG, "GL init failed", e)
+            _releaseGl()
+            return
         }
-    }
-
-    private fun _drawLoop() {
-        Matrix.setIdentityM(texMatrix, 0)
-        synchronized(lock) {
-            if (!running) return
-            inputSurface = Surface(surfaceTexture)
-            if (pendingDisplay != null) displayDirty = true
-            lock.notifyAll()
-        }
+        var frame = 0L
         while (true) {
             var newDisplay: Surface? = null
             var displayChanged = false
-            var doFrame = false
             synchronized(lock) {
-                while (running && !frameAvailable && !displayDirty) lock.wait()
+                while (running && pendingFrame == 0L && !displayDirty) lock.wait()
                 if (running && displayDirty) {
                     newDisplay = pendingDisplay
                     displayChanged = true
                 }
-                if (running && frameAvailable) {
-                    frameAvailable = false
-                    doFrame = true
+                if (pendingFrame != 0L) {
+                    frame = pendingFrame
+                    pendingFrame = 0L
                 }
             }
             if (!running) break
-            if (displayChanged) {
-                if (newDisplay !== boundDisplay) retriedDisplay = false
-                _bindDisplay(newDisplay)
-                synchronized(lock) {
-                    if (pendingDisplay === newDisplay && !retryPending) displayDirty = false
+            try {
+                if (displayChanged) _bindDisplay(newDisplay)
+                // Retain a static frame across a failed makeCurrent. Wait for a new
+                // frame or Surface change instead of spinning or releasing a live codec's input.
+                if (frame != 0L && _consumeAndDraw(frame)) frame = 0L
+            } catch (e: RuntimeException) {
+                _displayError(e.javaClass.simpleName)
+            } finally {
+                if (displayChanged) synchronized(lock) {
+                    if (pendingDisplay === newDisplay) displayDirty = false
                     lock.notifyAll()
                 }
             }
-            if (doFrame) {
-                if (retryPending) frameAvailable = true else _consumeAndDraw()
-            }
         }
+        _releaseGl()
     }
 
-    // Retry one failed bind/swap on the live window. An old Surface can disappear
-    // while a replacement is already queued, which is a normal lifecycle event.
-    private var retryPending = false
-    private fun _displayError(operation: String) {
-        val code = EGL14.eglGetError()
-        synchronized(lock) {
-            if (!running || sessionId == 0L || boundDisplay !== pendingDisplay || boundDisplay?.isValid != true) return
-            check(!retriedDisplay) { "$operation failed ($code)" }
-            retriedDisplay = true
-            retryPending = true
-            displayDirty = true
+    private fun _displayError(reason: String) {
+        val sid = sessionId
+        if (sid != 0L && errorSession != sid) {
+            errorSession = sid
+            onDisplayError(sid, reason)
         }
     }
 
     private fun _bindDisplay(surface: Surface?) {
-        retryPending = false
-        boundDisplay = surface
         val egl = egl ?: return
         if (window != EGL14.EGL_NO_SURFACE) {
             egl.makeCurrent()
@@ -197,34 +167,36 @@ class VideoPipeline(
         }
         if (surface == null || !surface.isValid) return
         window = egl.windowSurface(surface)
-        if (window == EGL14.EGL_NO_SURFACE) return _displayError("eglCreateWindowSurface")
-        if (!egl.makeCurrent(window)) return _displayError("eglMakeCurrent")
+        if (window == EGL14.EGL_NO_SURFACE) {
+            return _displayError("eglCreateWindowSurface:${EGL14.eglGetError()}")
+        }
         winW = egl.query(window, EGL14.EGL_WIDTH)
         winH = egl.query(window, EGL14.EGL_HEIGHT)
         // an idle source sends no new frames, so repaint last one or new surface stays black
-        if (hasFrame) _render()
+        if (latchedSession != 0L && latchedSession == sessionId) {
+            if (egl.makeCurrent(window)) _render() else _displayError("eglMakeCurrent:${EGL14.eglGetError()}")
+        }
     }
 
-    private fun _consumeAndDraw() {
-        val st = surfaceTexture ?: return
-        val egl = egl ?: return
-        if (window == EGL14.EGL_NO_SURFACE) {
-            // no display: keep consuming so decoder doesn't stall, and capture transform matrix for first repaint
-            egl.makeCurrent()
-            st.updateTexImage()
-            st.getTransformMatrix(texMatrix)
-            hasFrame = true
-            return
+    private fun _consumeAndDraw(sid: Long): Boolean {
+        val st = surfaceTexture ?: return false
+        val egl = egl ?: return false
+        val draw = window != EGL14.EGL_NO_SURFACE && egl.makeCurrent(window)
+        // Keep draining into the pbuffer while a display is missing or being replaced.
+        if (!draw) {
+            if (window != EGL14.EGL_NO_SURFACE) _displayError("eglMakeCurrent:${EGL14.eglGetError()}")
+            if (!egl.makeCurrent()) return false
         }
-        if (!egl.makeCurrent(window)) return _displayError("eglMakeCurrent")
         st.updateTexImage()
         st.getTransformMatrix(texMatrix)
-        hasFrame = true
-        _render()
+        latchedSession = sid
+        if (draw) _render()
+        return true
     }
 
     private fun _render() {
-        if (sessionId == 0L) return
+        val sid = latchedSession
+        if (sid == 0L || sid != sessionId) return
         GLES20.glViewport(0, 0, winW, winH)
         GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
         GLES20.glUseProgram(program)
@@ -238,11 +210,10 @@ class VideoPipeline(
         GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
         GLES20.glDisableVertexAttribArray(aPos)
         GLES20.glDisableVertexAttribArray(aTex)
-        if (egl?.swap(window) != true) return _displayError("eglSwapBuffers")
-        retriedDisplay = false
-        if (!displayed) {
-            displayed = true
-            onFirstDisplay(sessionId)
+        if (egl?.swap(window) != true) return _displayError("eglSwapBuffers:${EGL14.eglGetError()}")
+        if (sid == sessionId && displayedSession != sid) {
+            displayedSession = sid
+            onFirstDisplay(sid)
         }
     }
 
@@ -261,14 +232,6 @@ class VideoPipeline(
         GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
         surfaceTexture = SurfaceTexture(oesTex).also {
             if (videoW > 0 && videoH > 0) it.setDefaultBufferSize(videoW, videoH)
-            it.setOnFrameAvailableListener { source ->
-                synchronized(lock) {
-                    if (source === surfaceTexture) {
-                        frameAvailable = true
-                        lock.notifyAll()
-                    }
-                }
-            }
         }
     }
 
@@ -301,24 +264,30 @@ class VideoPipeline(
             surfaceTexture = null
             inputSurface?.release()
             inputSurface = null
-            frameAvailable = false
-            hasFrame = false
-            displayDirty = pendingDisplay != null
-            lock.notifyAll()
+            pendingFrame = 0L
+            latchedSession = 0L
+            sessionId = 0L
         }
-        st?.release()
-        egl?.let {
-            if (window != EGL14.EGL_NO_SURFACE) it.destroySurface(window)
-            it.close()
+        try {
+            st?.release()
+            egl?.let {
+                if (window != EGL14.EGL_NO_SURFACE) it.destroySurface(window)
+                it.close()
+            }
+        } finally {
+            egl = null
+            window = EGL14.EGL_NO_SURFACE
+            synchronized(lock) {
+                displayDirty = pendingDisplay != null
+                thread = null
+                running = false
+                lock.notifyAll()
+            }
         }
-        egl = null
-        boundDisplay = null
-        window = EGL14.EGL_NO_SURFACE
     }
 
     companion object {
         private const val TAG = "VideoPipeline"
-        private const val SURFACE_WAIT_MS = 1_000L
 
         private val POS = _fb(floatArrayOf(-1f, -1f, 1f, -1f, -1f, 1f, 1f, 1f))
         private val TEX = _fb(floatArrayOf(0f, 0f, 1f, 0f, 0f, 1f, 1f, 1f))

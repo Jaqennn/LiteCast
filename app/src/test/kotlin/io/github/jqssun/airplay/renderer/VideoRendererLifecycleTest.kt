@@ -5,22 +5,32 @@ import android.graphics.SurfaceTexture
 import android.media.MediaCodec
 import android.media.MediaFormat
 import android.opengl.EGL14
+import android.opengl.EGLContext
+import android.opengl.EGLDisplay
 import android.opengl.EGLSurface
+import android.os.Looper
 import android.view.Surface
 import androidx.test.core.app.ApplicationProvider
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotSame
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.Implementation
+import org.robolectric.annotation.Implements
+import org.robolectric.shadows.ShadowEGL14
 import org.robolectric.util.ReflectionHelpers
 import java.nio.ByteBuffer
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
+import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -61,6 +71,7 @@ class VideoRendererLifecycleTest {
         private val emitOutputOnce: Boolean = true,
         private var delayedPolls: Int = 0,
     ) : VideoCodecHandle {
+        lateinit var outputSurface: Surface
         private var released = false
         private var outputRemaining = if (emitOutputOnce) 1 else 0
         private val inputBuf = ByteBuffer.allocate(4096)
@@ -72,6 +83,7 @@ class VideoRendererLifecycleTest {
         }
 
         override fun configure(format: MediaFormat, surface: Surface) {
+            outputSurface = surface
             events.add("configure:$name")
             if (failConfigure) throw IllegalStateException("hw configure rejected")
         }
@@ -177,6 +189,102 @@ class VideoRendererLifecycleTest {
         renderer.testSurfaceProvider = { surface }
         renderer.scheduledOutputBufferRelease = false
         return renderer to surface
+    }
+
+    @Implements(EGL14::class)
+    class TransientEglFailure : ShadowEGL14() {
+        companion object {
+            @Volatile var reject = false
+
+            @JvmStatic
+            @Implementation(methodName = "eglMakeCurrent")
+            @Suppress("UNUSED_PARAMETER")
+            fun makeCurrent(display: EGLDisplay?, draw: EGLSurface?, read: EGLSurface?, context: EGLContext?) = !reject
+        }
+    }
+
+    @Test
+    @Config(shadows = [TransientEglFailure::class])
+    fun failedMakeCurrentPreservesStaticFrameAndCodecInputUntilRebind() {
+        val displayed = LinkedBlockingQueue<Long>()
+        val errors = LinkedBlockingQueue<String>()
+        val pipeline = VideoPipeline({ displayed.add(it) }, { _, cause -> errors.add(cause) })
+        val old = Surface(SurfaceTexture(1))
+        val replacement = Surface(SurfaceTexture(2))
+        try {
+            pipeline.start(8L)
+            val input = checkNotNull(pipeline.inputSurface)
+            pipeline.setDisplaySurface(old)
+            TransientEglFailure.reject = true
+            input.unlockCanvasAndPost(input.lockCanvas(null))
+            shadowOf(Looper.getMainLooper()).idle()
+            assertTrue(errors.poll(3, TimeUnit.SECONDS)?.startsWith("eglMakeCurrent") == true)
+            pipeline.setDisplaySurface(null)
+            assertTrue(input.isValid)
+            assertTrue(displayed.isEmpty())
+
+            TransientEglFailure.reject = false
+            pipeline.setDisplaySurface(replacement)
+            assertEquals(8L, displayed.poll(3, TimeUnit.SECONDS))
+        } finally {
+            TransientEglFailure.reject = false
+            pipeline.release()
+            old.release()
+            replacement.release()
+        }
+    }
+
+    @Test
+    fun mirrorRestartReusesInputAndOnlyReportsNewSwapsWithOffThreadDiagnostics() {
+        val (renderer, display) = newRenderer()
+        renderer.testSurfaceProvider = null // Exercise the GL worker and Robolectric's EGL shadow.
+        val frames = LinkedBlockingQueue<Pair<Long, Thread>>()
+        val diagnostics = LinkedBlockingQueue<Thread>()
+        renderer.firstFrameCallback = { frames.add(it to Thread.currentThread()) }
+        renderer.diagnosticCallback = {
+            if (it.startsWith("video.first-display ")) diagnostics.add(Thread.currentThread())
+        }
+        lateinit var codec: FakeCodec
+        renderer.testCandidateProvider = { _, _, _ -> VideoCodecCandidate("hw", false) }
+        renderer.codecFactory = {
+            FakeCodec(it, mutableListOf(), AtomicInteger(), AtomicInteger()).also { codec = it }
+        }
+
+        fun postFrame(input: Surface) {
+            input.unlockCanvasAndPost(input.lockCanvas(null))
+        }
+        try {
+            renderer.setResolution(1280, 720)
+            renderer.setSurface(display)
+            renderer.startSession(1L)
+            renderer.feedFrame(h264Idr(), 1_000_000L, false)
+            val input = codec.outputSurface
+            postFrame(input)
+            shadowOf(Looper.getMainLooper()).idle()
+            val first = checkNotNull(frames.poll(3, TimeUnit.SECONDS))
+            assertEquals(1L, first.first)
+            assertNotSame(first.second, checkNotNull(diagnostics.poll(3, TimeUnit.SECONDS)))
+
+            postFrame(input) // Leave a SurfaceTexture callback queued for the old session.
+            renderer.stopSession(1L)
+            assertTrue(input.isValid)
+            renderer.startSession(2L)
+            renderer.feedFrame(h264Idr(), 2_000_000L, false)
+            assertSame(input, codec.outputSurface)
+            shadowOf(Looper.getMainLooper()).idle()
+            renderer.setSurface(display)
+            renderer.clearSurface(display)
+            assertTrue(frames.isEmpty())
+
+            // A lone static frame decoded offscreen must paint when a display returns.
+            postFrame(input)
+            shadowOf(Looper.getMainLooper()).idle()
+            renderer.setSurface(display)
+            assertEquals(2L, frames.poll(3, TimeUnit.SECONDS)?.first)
+        } finally {
+            renderer.release()
+            display.release()
+        }
     }
 
     @Test

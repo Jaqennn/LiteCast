@@ -45,27 +45,28 @@ static inline bool playback_publish(playback_wait_t *w, uint64_t id, bool ready,
     return true;
 }
 
-static inline int64_t playback_now_ms(void) {
+static inline int64_t playback_now_ns(void) {
     struct timespec now;
     clock_gettime(CLOCK_MONOTONIC, &now);
-    return (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+    return (int64_t)now.tv_sec * 1000000000 + now.tv_nsec;
 }
 
-/* /play runs on the sole httpd worker. Yield to new requests (including /stop
- * or peer disconnect) without reading any bytes or dispatching reentrantly. */
+/* /play runs on the sole httpd worker. Check for pending controls at most
+ * every 100 ms, keeping the final absolute deadline at clock precision. */
 static inline const char *playback_wait_until(playback_wait_t *w, pthread_mutex_t *lock,
-                                               uint64_t id, int64_t deadline_ms,
+                                               uint64_t id, int64_t deadline_ns,
                                                bool (*has_input)(void *), void *server) {
     for (;;) {
         if (w->stopping) return "shutdown";
         if (w->id != id) return "replaced";
         if (!id || w->ended) return "ended";
         if (w->ready) return "ready";
+        int64_t now = playback_now_ns();
+        if (now >= deadline_ns) return "timeout";
         if (has_input(server)) return "control_pending";
-        int64_t now = playback_now_ms();
-        if (now >= deadline_ms) return "timeout";
-        int64_t wake = now + 100 < deadline_ms ? now + 100 : deadline_ms;
-        struct timespec ts = { (time_t)(wake / 1000), (long)(wake % 1000) * 1000000 };
+        int64_t wake = now + 100000000;
+        if (wake > deadline_ns) wake = deadline_ns;
+        struct timespec ts = { (time_t)(wake / 1000000000), (long)(wake % 1000000000) };
         int rc = pthread_cond_timedwait(&w->changed, lock, &ts);
         if (rc != 0 && rc != EINTR && rc != ETIMEDOUT) return "error";
     }

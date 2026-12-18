@@ -88,7 +88,6 @@ class AirPlayVideoPlayer(private val context: Context) {
     var onTracksChanged: ((VideoTracksState) -> Unit)? = null
     var onCues: ((List<SubtitleCue>) -> Unit)? = null
     var onEnded: (() -> Unit)? = null
-    var onFirstFrame: (() -> Unit)? = null
     var diagnosticCallback: ((String) -> Unit)? = null
     // LiteCast: return true when the error was handled (e.g. retried); otherwise onEnded runs
     var onError: ((PlaybackException) -> Boolean)? = null
@@ -142,17 +141,17 @@ class AirPlayVideoPlayer(private val context: Context) {
         }
 
         override fun onRenderedFirstFrame(eventTime: AnalyticsListener.EventTime, output: Any, renderTimeMs: Long) {
-            if (!current || rendered || output !== pendingSurface) return
+            val surface = pendingSurface ?: return
+            if (!current || rendered || output !== surface || !surface.isValid) return
             rendered = true
             trace("first-frame")
-            onFirstFrame?.invoke()
         }
 
         override fun onPlaybackStateChanged(state: Int) {
             if (!current) return
             if (state == Player.STATE_READY && !ready) {
                 ready = true
-                trace("ready")
+                trace("ready audioOnly=${isAudioOnly(player?.currentTracks ?: currentTracks)}")
                 _reportPlaybackInfo()
             }
             if (state == Player.STATE_ENDED) onEnded?.invoke()
@@ -374,7 +373,7 @@ class AirPlayVideoPlayer(private val context: Context) {
 
     fun setSurface(surface: Surface) = _runOnMain {
         pendingSurface = surface
-        _bindSurface(surface)
+        _bindSurface(surface.takeIf { it.isValid })
     }
 
     // no-op if a newer surface already replaced this one; runs synchronously on main so surfaceDestroyed is honored
@@ -388,7 +387,7 @@ class AirPlayVideoPlayer(private val context: Context) {
         val p = player ?: return
         try {
             p.setVideoSurface(surface)
-            listener?.trace(if (surface != null && surface.isValid) "surface.ready" else "surface.detached")
+            listener?.trace(if (surface != null) "surface.ready" else "surface.detached")
         } catch (e: RuntimeException) {
             listener?.onPlayerError(PlaybackException("Video surface", e, PlaybackException.ERROR_CODE_UNSPECIFIED))
         }
@@ -529,7 +528,7 @@ class AirPlayVideoPlayer(private val context: Context) {
                 audioTracks = audioItems,
                 subtitleTracks = subtitleItems,
                 subtitlesDisabled = subtitlesDisabled,
-                audioOnly = audioItems.isNotEmpty() && !tracks.containsType(C.TRACK_TYPE_VIDEO),
+                audioOnly = isAudioOnly(tracks),
             )
         )
     }
@@ -585,6 +584,10 @@ class AirPlayVideoPlayer(private val context: Context) {
     companion object {
         private const val TAG = "AirPlayVideoPlayer"
         private const val REPORT_INTERVAL_MS = 250L
+
+        // A manifest can advertise video for which this TV has no decoder.
+        internal fun isAudioOnly(tracks: Tracks): Boolean =
+            tracks.isTypeSelected(C.TRACK_TYPE_AUDIO) && !tracks.isTypeSelected(C.TRACK_TYPE_VIDEO)
 
         // Exception messages can contain complete signed URLs, request headers and local paths.
         @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
