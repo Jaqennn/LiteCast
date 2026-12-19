@@ -134,11 +134,18 @@ adb install -r LiteCast.apk
    adb shell appops set io.github.litecast APP_AUTO_START allow
    adb shell appops set io.github.litecast AUTO_START allow
    ```
-3. 启动一次轻投：
+3. 极米（XGIMI）投影仪再运行下面几条。部分极米固件会把所有第三方 App 的前台服务当成普通后台服务，轻投退到后台约 1 分钟就会被系统停掉；加入电池优化白名单后不再因此停止。极米还会在开机时重置按包名设置的悬浮窗权限，所以要用 `--uid` 再设一次：
+   ```
+   adb shell dumpsys deviceidle whitelist +io.github.litecast
+   adb shell appops set --uid io.github.litecast SYSTEM_ALERT_WINDOW allow
+   adb shell appops write-settings
+   ```
+   第一条输出 `Added: io.github.litecast` 才算成功。其他品牌不需要这一步。
+4. 启动一次轻投：
    ```
    adb shell am start -W -n io.github.litecast/io.github.litecast.tv.HomeActivity
    ```
-   输出里要有 `Status: ok`。启动过一次以后，轻投会在后台待命，电视重启后也会自己启动。
+   输出里要有 `Status: ok`。启动过一次以后，轻投会在后台待命，电视重启后也会自己启动（部分极米投影仪除外，见「常见情况」）。
 
 ## 验收
 
@@ -156,13 +163,15 @@ adb shell appops get io.github.litecast SYSTEM_ALERT_WINDOW
 - 第一条：`package:io.github.litecast`
 - 第二条：`versionName=` 后面是发布页上的最新版本号
 - 第三条：有一行包含 `AirPlayService`（后台接收服务在运行）
-- 第四条：`allow`（Android 5.x 上没有这一项，跳过）
+- 第四条：`allow`（Android 5.x 上没有这一项，跳过）。极米投影仪上只要有 `Uid mode: SYSTEM_ALERT_WINDOW: allow` 就行，另一行显示 `ignore` 不影响
 
 然后请用户看电视：轻投主页上大字是电视在手机上显示的名字，两个状态点是绿的。再请用户实测一次：iPhone 打开 控制中心 → 屏幕镜像，或者在视频 App 里点投屏按钮，列表里能看到「轻投」或用户自定义的名字，选它能投过去。用户确认能投，才算装好。
 
 ## 常见情况
 
 - **手机上找不到电视**：手机和电视要在同一个局域网；路由器的「访客网络」「AP 隔离」会挡住发现；手机开着 VPN 时可能看不到；iPhone 上的视频 App 要在 设置 → 隐私与安全性 → 本地网络 里允许。装了乐播的电视上，手机列表可能要等几秒才出现轻投。
+- **极米投影仪重启后手机上找不到**：部分极米固件（已在 Z9X 4K、Android 14、固件 v6.15.58 上确认）不会为第三方 App 启动进程来接收开机广播，轻投的开机自启因此不生效，也没有可以打开的开关。告诉用户：每次重启后打开一次轻投，再按主页键退出即可。不要为此安装其他 App 或停用系统应用。
+- **极米投影仪刚打开轻投时能找到，过一两分钟就找不到**：确认第 6 步第 3 条成功了，再打开一次轻投。
 - **投屏了但电视没反应**：确认第 6 步第 1 条成功了；或者请用户先打开轻投再投。
 - **列表里有两个电视名字**：默认名为「轻投」的是本应用，另一个是电视自带的投屏。不要替用户停用自带的投屏；用户自己想停用时，告诉他在 设置 → 应用 里找。
 
@@ -173,5 +182,7 @@ adb shell appops get io.github.litecast SYSTEM_ALERT_WINDOW
 ```
 adb uninstall io.github.litecast
 ```
+
+极米投影仪上做过第 6 步第 3 条的，卸载前先运行 `adb shell dumpsys deviceidle whitelist -io.github.litecast`。
 
 输出 `Success` 就还原好了。轻投不改电视的系统设置，也不停用任何应用，卸载后电视和装之前一样。如果用户自己停用过电视自带的投屏、现在想恢复：先运行 `adb shell pm list packages -d` 找到它的包名，告诉用户，用户同意后运行 `adb shell pm enable <包名>`。
