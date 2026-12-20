@@ -1,0 +1,47 @@
+diff --git a/lib/airplay_video.c b/lib/airplay_video.c
+index 20c6bad..3301072 100644
+--- a/lib/airplay_video.c
++++ b/lib/airplay_video.c
+@@ -340,7 +340,7 @@ typedef struct language_s {
+     const char *start;
+     int len;
+     bool is_default;
+-    char code[6];
++    char code[64];    /* RFC 5646 tags such as zh-Hant; longer ones are cut */
+     char *name;
+ } language_t;
+ 
+@@ -409,7 +409,11 @@ language_t* master_playlist_process_language(const char * data, int *slices, int
+         if (!(end = strchr(++ptr,'"'))) {
+             break;
+         }
+-        strncpy(languages[i].code, ptr, end - ptr);
++        size_t len_code = end - ptr;
++        if (len_code >= sizeof(languages[i].code)) {
++            len_code = sizeof(languages[i].code) - 1;
++        }
++        memcpy(languages[i].code, ptr, len_code);
+         if (!(ptr = strchr(ptr,'\n'))) {
+             break;
+         }
+@@ -520,18 +524,8 @@ char * select_master_playlist_language(airplay_video_t *airplay_video, char *mas
+ 
+     /* update stored language code, name if changed */
+     if (name != language_name) {   /* compare addresses */
+-        size_t len = strlen(name);
+-        char *new_language_name = (char *) calloc(len + 1, sizeof(char));
+-        char *new_language_code = (char *) calloc(len + 1, sizeof(char));
+-        if (!new_language_name || !new_language_code) {
+-            printf("Memory allocation failure (new_language_name/code\n");
+-            exit (1);
+-        }
+-        memcpy(new_language_name, name, len);
+-        set_language_name(airplay_video, new_language_name, len);
+-        len = strlen(code);
+-        memcpy(new_language_code, code, len);
+-        set_language_code(airplay_video, new_language_code, len);
++        set_language_name(airplay_video, name, strlen(name));
++        set_language_code(airplay_video, code, strlen(code));
+     }
+     
+     int len = 0;

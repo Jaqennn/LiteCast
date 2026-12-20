@@ -235,6 +235,28 @@ static void check_mirror(logger_t *logger) {
     sem_destroy(&exited);
 }
 
+/* YouTube offers dubbed audio as "zh-Hant" etc.; codes can also be longer than their names. */
+static void check_language(raop_t *r) {
+    const char *head = "#EXTM3U\n", *tail = "#EXT-X-STREAM-INF:BANDWIDTH=1\nmlhls://localhost/v/1\n";
+    const char *media = "#EXT-X-MEDIA:URI=\"mlhls://localhost/a/%d\",TYPE=AUDIO,GROUP-ID=\"g\",DEFAULT=%s,"
+                        "NAME=\"%s\",LANGUAGE=\"%s\",YT-EXT-AUDIO-CONTENT-ID=\"x\"\n";
+    const char *codes[] = {"zh-Hant", "zh-Hans", "es-419", "sr-Latn-RS-x-a-private-tag-longer-than-any-real-one-0123456789-abc"};
+    for (int i = 0; i < 4; i++) {
+        char english[256], other[256], all[1024], want[1024];
+        snprintf(english, sizeof(english), media, 1, "NO", "English", "en");
+        snprintf(other, sizeof(other), media, 2, "YES", "A", codes[i]);
+        snprintf(all, sizeof(all), "%s%s%s%s", head, english, other, tail);
+        snprintf(want, sizeof(want), "%s%s%s", head, other, tail);
+        airplay_video_t *video = airplay_video_init(r, 7000, NULL);
+        char *got = select_master_playlist_language(video, strdup(all));
+        assert(!strcmp(got, want));
+        assert(!strcmp(get_language_name(video), "A"));
+        assert(!strncmp(get_language_code(video), codes[i], 35)); /* longest real tag */
+        free(got);
+        airplay_video_destroy(video);
+    }
+}
+
 int main(void) {
     logger_t *logger = logger_init();
     logger_set_level(logger, -1);
@@ -250,6 +272,7 @@ int main(void) {
     raop_conn_t sender = {.raop = &r, .client_session_id = "A"};
     check_hls(&r, &sender, channels);
     check_control(&sender, channels);
+    check_language(&r);
     check_mirror(logger);
     logger_destroy(logger);
     puts("AirPlay HTTP and mirror session regressions passed");
