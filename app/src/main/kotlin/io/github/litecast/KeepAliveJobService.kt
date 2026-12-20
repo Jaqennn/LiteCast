@@ -17,6 +17,8 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
+import android.os.Process
+import android.os.SystemClock
 import android.provider.Settings
 import android.util.Log
 import androidx.core.content.edit
@@ -42,16 +44,21 @@ class KeepAliveJobService : JobService() {
         if (minutes == 0) return false
         // First, so that being killed during this check does not break the chain
         nextScheduled = schedule(this, if (params?.jobId == JOB_A) JOB_B else JOB_A, minutes)
-        if (!shouldRun(this, prefs) || isReceiverRunning(this)) {
+        val running = isReceiverRunning(this)
+        if (!shouldRun(this, prefs) || (running && !processJustStarted())) {
             if (nextScheduled) return false
             finish(params, 0L)
             return true
         }
-        BootReceiver.startReceiver(this, background = true)
+        // Waking the process for this job can also revive the sticky receiver just before this point
+        if (!running) BootReceiver.startReceiver(this, background = true)
         // A running job protects the process; without it the app can be killed while AirPlay starts
         finish(params, STARTUP_MS)
         return true
     }
+
+    private fun processJustStarted(): Boolean = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N &&
+        SystemClock.elapsedRealtime() - Process.getStartElapsedRealtime() < STARTUP_MS
 
     /** Without a next check, JobScheduler retries this one with its own backoff. */
     private fun finish(params: JobParameters?, delayMs: Long) {

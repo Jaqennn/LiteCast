@@ -25,6 +25,7 @@ import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowSystemClock
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [29])
@@ -42,6 +43,13 @@ class KeepAliveJobServiceTest {
     private fun setBootCount(n: Int) = Settings.Global.putInt(app.contentResolver, Settings.Global.BOOT_COUNT, n)
     private fun setMinutes(n: Int) = Prefs.KEEP_ALIVE_MINUTES.write(prefs, n).also { shadowOf(Looper.getMainLooper()).idle() }
     private fun runJob() = Robolectric.buildService(KeepAliveJobService::class.java).create().get().onStartJob(null)
+
+    private fun setReceiverRunning() {
+        val manager = app.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+        shadowOf(manager).setServices(listOf(ActivityManager.RunningServiceInfo().apply {
+            service = ComponentName(app, AirPlayService::class.java); foreground = true; pid = 1
+        }))
+    }
 
     private fun assertReceiverStarted() {
         val started = shadowOf(app).nextStartedService
@@ -83,12 +91,17 @@ class KeepAliveJobServiceTest {
         assertEquals(5 * 60_000L, KeepAliveJobService.pending(app).first().minLatencyMillis)
     }
 
+    @Test fun receiverRevivedWithTheProcessIsStillProtectedDuringStartup() {
+        setMinutes(5)
+        setReceiverRunning()
+        assertTrue(runJob())
+        assertNothingStarted()
+    }
+
     @Test fun runningReceiverIsLeftAlone() {
         setMinutes(5)
-        val manager = app.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
-        shadowOf(manager).setServices(listOf(ActivityManager.RunningServiceInfo().apply {
-            service = ComponentName(app, AirPlayService::class.java); foreground = true; pid = 1
-        }))
+        ShadowSystemClock.advanceBy(Duration.ofMinutes(1))
+        setReceiverRunning()
         assertFalse(runJob())
         assertNothingStarted()
         assertFalse(KeepAliveJobService.pending(app).isEmpty())
