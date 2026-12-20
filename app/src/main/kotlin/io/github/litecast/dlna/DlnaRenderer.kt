@@ -32,14 +32,27 @@ import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.atomic.AtomicInteger
 
-class DlnaRenderer(
+class DlnaRenderer internal constructor(
     private val context: Context,
-    private val uuid: String,
-    private val friendlyName: () -> String,
-    private val version: String,
     host: AvTransport.Host,
     private val log: (String) -> Unit,
+    private val findLan: DlnaRenderer.() -> Lan?,
+    private val openHttp: (InetAddress, Int, Dlna.Controller) -> HttpServer,
+    private val openSsdp: (InetAddress, String) -> SsdpServer,
 ) : Dlna.Controller {
+
+    constructor(
+        context: Context,
+        uuid: String,
+        friendlyName: () -> String,
+        version: String,
+        host: AvTransport.Host,
+        log: (String) -> Unit,
+    ) : this(
+        context, host, log, { selectLan() },
+        { ip, port, controller -> HttpServer(ip, port, uuid, friendlyName, version, controller, log) },
+        { ip, url -> SsdpServer(ip, uuid, url, log) },
+    )
 
     enum class Status { STOPPED, STARTING, READY, ERROR }
 
@@ -48,6 +61,9 @@ class DlnaRenderer(
     private val generation = AtomicInteger()
     private val stateLock = Any()
     private val refreshTask = Runnable { refreshNetwork() }
+    private var retryTask: Runnable? = null
+    private var retryCount = 0
+    private var readySince = 0L
     private val audio = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
     private val connectivity = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
     private var multicastLock: WifiManager.MulticastLock? = null
@@ -56,8 +72,10 @@ class DlnaRenderer(
     @Volatile private var ssdp: SsdpServer? = null
     @Volatile private var started = false
 
-    @Volatile var address: String = ""
-        private set
+    // A new Wi-Fi or Ethernet network can reuse the old IPv4 address.
+    internal data class Lan(val network: Network, val ip: InetAddress)
+    @Volatile private var currentLan: Lan? = null
+    val address: String get() = currentLan?.ip?.hostAddress.orEmpty()
     @Volatile var status: Status = Status.STOPPED
         private set
     var onStatusChanged: ((Status) -> Unit)? = null
@@ -86,9 +104,9 @@ class DlnaRenderer(
 
     // ---------------------------------------------------------------- lifecycle
 
-    fun start() {
+    @Synchronized fun start() {
         synchronized(stateLock) {
-            if (started) return
+            if (started || network.isShutdown) return
             started = true
             setStatusLocked(Status.STARTING)
         }
@@ -110,12 +128,13 @@ class DlnaRenderer(
         main.post(refreshTask)
     }
 
-    fun stop() {
+    @Synchronized fun stop() {
         synchronized(stateLock) {
             if (!started) return
             started = false
             generation.incrementAndGet()
-            address = ""
+            resetRetriesLocked()
+            currentLan = null
             setStatusLocked(Status.STOPPED)
         }
         main.removeCallbacks(refreshTask)
@@ -128,7 +147,7 @@ class DlnaRenderer(
         multicastLock = null
     }
 
-    fun release() {
+    @Synchronized fun release() {
         stop()
         network.shutdown()
     }
@@ -140,29 +159,59 @@ class DlnaRenderer(
         main.post { onStatusChanged?.invoke(value) }
     }
 
-    private fun setStatusIfCurrent(ticket: Int, value: Status) {
+    private fun resetRetriesLocked() {
+        retryTask?.let(main::removeCallbacks)
+        retryTask = null
+        retryCount = 0
+    }
+
+    private fun failed(ticket: Int, reason: String) {
         synchronized(stateLock) {
             if (!started || ticket != generation.get()) return
-            setStatusLocked(value)
+            // Invalidate both listeners together. Only the first failure may enqueue a rebuild.
+            val retryTicket = generation.incrementAndGet()
+            network.execute { closeServers() }
+            // A successful bind alone must not reset the budget for sockets that die immediately.
+            if (status == Status.READY && SystemClock.elapsedRealtime() - readySince >= STABLE_MS) retryCount = 0
+            setStatusLocked(Status.ERROR)
+            if (retryCount >= MAX_RETRIES) {
+                log("DLNA $reason; retry limit reached, waiting for a network change")
+                return
+            }
+            val delay = 1_000L shl retryCount++
+            retryTask = Runnable { refreshNetwork(retryTicket) }.also { main.postDelayed(it, delay) }
+            log("DLNA $reason; retry $retryCount/$MAX_RETRIES in ${delay}ms")
         }
     }
 
-    private fun refreshNetwork() {
+    internal fun refreshNetwork() = refreshNetwork(null)
+
+    private fun refreshNetwork(retryTicket: Int?) {
         if (!started) return
-        val candidate = lanAddress()
-        val next = candidate?.hostAddress ?: ""
-        if (next == address && (if (next.isEmpty()) status == Status.ERROR else http != null)) return
+        val next = findLan()
         val ticket = synchronized(stateLock) {
-            if (!started) return
-            address = next
+            if (!started || (retryTicket != null && retryTicket != generation.get())) return
+            if (next != currentLan) {
+                resetRetriesLocked()
+            } else if (next == null) {
+                if (status == Status.ERROR) return
+            } else if (retryTicket == null) {
+                // Ignore duplicate network notifications during a bind or a scheduled backoff.
+                if (status == Status.READY && (http?.isAlive != true || ssdp?.isAlive != true)) {
+                    failed(generation.get(), "listener stopped")
+                }
+                return
+            }
+            retryTask = null
+            currentLan = next
+            setStatusLocked(if (next == null) Status.ERROR else Status.STARTING)
             generation.incrementAndGet()
         }
         try {
             network.execute {
-                closeServers()
                 if (!started || ticket != generation.get()) return@execute
-                if (candidate == null) {
-                    setStatusIfCurrent(ticket, Status.ERROR)
+                closeServers()
+                if (next == null) {
                     log("DLNA: no Wi-Fi or Ethernet address")
                     return@execute
                 }
@@ -170,37 +219,32 @@ class DlnaRenderer(
                 var newSsdp: SsdpServer? = null
                 try {
                     newHttp = try {
-                        HttpServer(candidate, PREFERRED_PORT, uuid, friendlyName, version, this, log)
+                        openHttp(next.ip, PREFERRED_PORT, this)
                     } catch (busy: java.io.IOException) {
                         log("DLNA port $PREFERRED_PORT unavailable: $busy")
-                        HttpServer(candidate, 0, uuid, friendlyName, version, this, log)
+                        openHttp(next.ip, 0, this)
                     }
-                    newSsdp = SsdpServer(candidate, uuid, newHttp.base() + "/description.xml", log)
+                    newSsdp = openSsdp(next.ip, newHttp.base() + "/description.xml")
                     val commit = synchronized(stateLock) {
                         if (!started || ticket != generation.get()) false
                         else {
+                            newHttp.start { failed(ticket, "HTTP listener stopped") }
+                            newSsdp.start { failed(ticket, "SSDP listener stopped") }
                             http = newHttp
                             ssdp = newSsdp
+                            readySince = SystemClock.elapsedRealtime()
+                            setStatusLocked(Status.READY)
                             true
                         }
                     }
                     if (!commit) {
                         newSsdp.close(); newHttp.close(); return@execute
                     }
-                    newHttp.start()
-                    newSsdp.start()
-                    setStatusIfCurrent(ticket, Status.READY)
                     log("DLNA ready on ${newHttp.base()}" + if (newSsdp.isListening) "" else " (announce-only)")
                 } catch (e: Exception) {
                     newSsdp?.close()
                     newHttp?.close()
-                    synchronized(stateLock) {
-                        if (started && ticket == generation.get()) {
-                            address = ""
-                            setStatusLocked(Status.ERROR)
-                        }
-                    }
-                    log("DLNA start failed: $e")
+                    failed(ticket, "start failed: $e")
                 }
             }
         } catch (e: RejectedExecutionException) { log("DLNA network refresh failed: $e") }
@@ -211,7 +255,7 @@ class DlnaRenderer(
         http?.close(); http = null
     }
 
-    private fun lanAddress(): InetAddress? {
+    private fun selectLan(): Lan? {
         val networks = connectivity.allNetworks.toMutableList()
         // activeNetwork needs Android 6.0; on 5.x the order of allNetworks has to do
         if (Build.VERSION.SDK_INT >= 23) connectivity.activeNetwork?.let { active -> networks.remove(active); networks.add(0, active) }
@@ -222,7 +266,7 @@ class DlnaRenderer(
             val links = connectivity.getLinkProperties(n) ?: continue
             for (link in links.linkAddresses) {
                 val a = link.address
-                if (a is Inet4Address && !a.isLoopbackAddress && !a.isLinkLocalAddress) return a
+                if (a is Inet4Address && !a.isLoopbackAddress && !a.isLinkLocalAddress) return Lan(n, a)
             }
         }
         return null
@@ -307,5 +351,7 @@ class DlnaRenderer(
 
     companion object {
         const val PREFERRED_PORT = 49595
+        private const val MAX_RETRIES = 5
+        private const val STABLE_MS = 60_000L
     }
 }

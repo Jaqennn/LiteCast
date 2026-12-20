@@ -27,17 +27,34 @@ public final class SsdpServer implements AutoCloseable {
     private final Consumer<String> log;
     private final List<String> types;
     private final boolean listening;
+    private volatile Thread receiveThread;
+    private volatile ScheduledFuture<?> announcements;
     private volatile boolean closed;
     private int pendingSearches;
     private long lastSearchLog;
+    // Announcements and replies run on the same scheduler thread.
+    private int failedAnnouncements;
+    private long lastSendLog = System.nanoTime() - TimeUnit.SECONDS.toNanos(10);
 
     public SsdpServer(InetAddress address, String uuid, String location, Consumer<String> log) throws IOException {
+        this(bind(address, log), uuid, location, log);
+    }
+
+    record Binding(MulticastSocket socket, boolean listening) {}
+
+    SsdpServer(Binding binding, String uuid, String location, Consumer<String> log) throws IOException {
+        socket = binding.socket;
+        listening = binding.listening;
         this.uuid = "uuid:" + uuid;
         this.location = location;
         this.log = log;
         types = new ArrayList<>(List.of("upnp:rootdevice", this.uuid, Dlna.DEVICE));
         for (String s : Dlna.SERVICES) types.add(Dlna.type(s));
         group = InetAddress.getByName(GROUP);
+        scheduler.setRemoveOnCancelPolicy(true);
+    }
+
+    private static Binding bind(InetAddress address, Consumer<String> log) throws IOException {
         NetworkInterface net = NetworkInterface.getByInetAddress(address);
         if (net == null) throw new IOException("No LAN interface");
         MulticastSocket bound = null;
@@ -53,20 +70,25 @@ public final class SsdpServer implements AutoCloseable {
             bound = new MulticastSocket(new InetSocketAddress(address, 0));
             log.accept("SSDP port 1900 busy; announcing only: " + busy);
         }
-        socket = bound;
-        listening = canListen;
         try {
-            socket.setNetworkInterface(net);
-            socket.setTimeToLive(4);
-            if (listening) socket.joinGroup(new InetSocketAddress(group, 1900), net);
-        } catch (IOException e) {
-            socket.close();
+            bound.setNetworkInterface(net);
+            bound.setTimeToLive(4);
+            if (canListen) bound.joinGroup(new InetSocketAddress(GROUP, 1900), net);
+            return new Binding(bound, canListen);
+        } catch (IOException | RuntimeException e) {
+            bound.close();
             throw e;
         }
-        scheduler.setRemoveOnCancelPolicy(true);
     }
 
     public boolean isListening() { return listening; }
+
+    public boolean isAlive() {
+        ScheduledFuture<?> task = announcements;
+        Thread thread = receiveThread;
+        return !closed && !socket.isClosed() && task != null && !task.isDone()
+                && (!listening || (thread != null && thread.isAlive()));
+    }
 
     /**
      * While we answer searches on 1900 a slow keep-alive is enough. When another receiver holds the
@@ -76,18 +98,42 @@ public final class SsdpServer implements AutoCloseable {
      */
     static long announceIntervalSeconds(boolean listening) { return listening ? 90 : 4; }
 
-    public void start() {
+    public void start() { start(() -> {}); }
+
+    public synchronized void start(Runnable onFailure) {
+        if (closed || announcements != null) return;
+        Runnable alive = () -> {
+            if (closed) return;
+            if (!socket.isClosed()) {
+                // Announce-only mode has no receive thread to notice a broken socket.
+                // Count whole, already-spaced rounds, not individual service packets.
+                if (announce("ssdp:alive") || listening) {
+                    failedAnnouncements = 0;
+                    return;
+                }
+                if (++failedAnnouncements < 3) return;
+            }
+            if (shutdown()) onFailure.run();
+        };
         // Controllers that only listen passively see us within a second; repeat in case of loss.
-        for (long delay : new long[]{0, 1, 3}) scheduler.schedule(() -> announce("ssdp:alive"), delay, TimeUnit.SECONDS);
+        for (long delay : new long[]{0, 1, 3}) scheduler.schedule(alive, delay, TimeUnit.SECONDS);
         long interval = announceIntervalSeconds(listening);
-        scheduler.scheduleWithFixedDelay(() -> announce("ssdp:alive"), interval, interval, TimeUnit.SECONDS);
+        announcements = scheduler.scheduleWithFixedDelay(alive, interval, interval, TimeUnit.SECONDS);
         if (!listening) return;
-        Thread t = new Thread(() -> {
+        receiveThread = new Thread(() -> receiveLoop(onFailure), "dlna-ssdp");
+        receiveThread.setDaemon(true);
+        receiveThread.start();
+    }
+
+    private void receiveLoop(Runnable onFailure) {
+        SocketRetry retry = new SocketRetry("SSDP receive", log);
+        try {
             byte[] buffer = new byte[8192];
             while (!closed) {
                 try {
                     DatagramPacket packet = new DatagramPacket(buffer, buffer.length);
                     socket.receive(packet);
+                    retry.succeeded();
                     if (packet.getAddress().isMulticastAddress() || packet.getAddress().isAnyLocalAddress()) continue;
                     String text = new String(packet.getData(), packet.getOffset(), packet.getLength(), StandardCharsets.US_ASCII);
                     Search search = parseSearch(text);
@@ -109,12 +155,15 @@ public final class SsdpServer implements AutoCloseable {
                         finally { synchronized (this) { pendingSearches--; } }
                     }, ThreadLocalRandom.current().nextInt(10, Math.max(11, Math.min(search.mx, 2) * 500)), TimeUnit.MILLISECONDS);
                 } catch (IOException e) {
-                    if (!closed) log.accept("SSDP receive failed: " + e);
-                } catch (RejectedExecutionException e) { if (!closed) log.accept("SSDP scheduling failed: " + e); }
+                    if (closed || socket.isClosed() || !retry.retry(e)) break;
+                } catch (RejectedExecutionException e) {
+                    if (!closed) log.accept("SSDP scheduling failed: " + e);
+                    break;
+                }
             }
-        }, "dlna-ssdp");
-        t.setDaemon(true);
-        t.start();
+        } finally {
+            if (shutdown()) onFailure.run();
+        }
     }
 
     public record Search(String st, int mx) {}
@@ -141,25 +190,41 @@ public final class SsdpServer implements AutoCloseable {
                 + "\r\nSERVER: " + HttpServer.SERVER + "\r\nST: " + type + "\r\nUSN: " + usn(type) + "\r\nCONTENT-LENGTH: 0\r\n\r\n", peer, port);
     }
 
-    private void announce(String nts) {
+    private boolean announce(String nts) {
+        boolean sent = false;
         for (String type : types) {
-            send("NOTIFY * HTTP/1.1\r\nHOST: " + GROUP + ":1900\r\nCACHE-CONTROL: max-age=1800\r\nLOCATION: " + location + "\r\nNT: " + type
+            sent |= send("NOTIFY * HTTP/1.1\r\nHOST: " + GROUP + ":1900\r\nCACHE-CONTROL: max-age=1800\r\nLOCATION: " + location + "\r\nNT: " + type
                     + "\r\nNTS: " + nts + "\r\nSERVER: " + HttpServer.SERVER + "\r\nUSN: " + usn(type) + "\r\nCONTENT-LENGTH: 0\r\n\r\n", group, 1900);
         }
+        return sent;
     }
 
-    private void send(String value, InetAddress peer, int port) {
+    private boolean send(String value, InetAddress peer, int port) {
         try {
             byte[] bytes = value.getBytes(StandardCharsets.US_ASCII);
             socket.send(new DatagramPacket(bytes, bytes.length, peer, port));
-        } catch (IOException e) { if (!closed) log.accept("SSDP send failed: " + e); }
+            return true;
+        } catch (IOException | SecurityException e) {
+            long now = System.nanoTime();
+            if (!closed && now - lastSendLog >= TimeUnit.SECONDS.toNanos(10)) {
+                lastSendLog = now;
+                log.accept("SSDP send failed: " + e);
+            }
+            return false;
+        }
     }
 
-    @Override public void close() {
-        if (closed) return;
-        try { announce("ssdp:byebye"); } catch (RuntimeException e) { log.accept("SSDP shutdown announcement failed: " + e); }
+    @Override public void close() { shutdown(); }
+
+    private synchronized boolean shutdown() {
+        if (closed) return false;
         closed = true;
+        if (receiveThread != null && receiveThread != Thread.currentThread()) receiveThread.interrupt();
         scheduler.shutdownNow();
-        socket.close();
+        try {
+            if (!socket.isClosed()) announce("ssdp:byebye");
+        } catch (RuntimeException e) { log.accept("SSDP shutdown announcement failed: " + e); }
+        finally { socket.close(); }
+        return true;
     }
 }

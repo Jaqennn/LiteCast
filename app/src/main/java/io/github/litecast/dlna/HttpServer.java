@@ -35,6 +35,8 @@ public final class HttpServer implements AutoCloseable {
     private final ScheduledExecutorService events = Executors.newSingleThreadScheduledExecutor();
     private final Map<String, Subscription> subscriptions = new ConcurrentHashMap<>();
     private final Set<String> pendingPublish = Collections.newSetFromMap(new ConcurrentHashMap<>());
+    private final Set<Socket> clients = Collections.newSetFromMap(new ConcurrentHashMap<>());
+    private volatile Thread acceptThread;
     private volatile boolean closed;
 
     private static final class Subscription {
@@ -55,27 +57,79 @@ public final class HttpServer implements AutoCloseable {
 
     public HttpServer(InetAddress address, int port, String uuid, Supplier<String> friendlyName, String version,
                       Dlna.Controller controller, Consumer<String> log) throws IOException {
+        this(bind(address, port), uuid, friendlyName, version, controller, log);
+    }
+
+    HttpServer(ServerSocket socket, String uuid, Supplier<String> friendlyName, String version,
+               Dlna.Controller controller, Consumer<String> log) {
         this.uuid = uuid; this.friendlyName = friendlyName; this.version = version; this.controller = controller; this.log = log;
-        socket = new ServerSocket();
-        socket.setReuseAddress(true);
-        socket.bind(new InetSocketAddress(address, port), 16);
-        base = "http://" + address.getHostAddress() + ":" + socket.getLocalPort();
+        this.socket = socket;
+        base = "http://" + socket.getInetAddress().getHostAddress() + ":" + socket.getLocalPort();
+    }
+
+    private static ServerSocket bind(InetAddress address, int port) throws IOException {
+        ServerSocket socket = new ServerSocket();
+        try {
+            socket.setReuseAddress(true);
+            socket.bind(new InetSocketAddress(address, port), 16);
+            return socket;
+        } catch (IOException | RuntimeException error) {
+            socket.close();
+            throw error;
+        }
     }
 
     public String base() { return base; }
 
-    public void start() {
-        Thread t = new Thread(() -> {
+    public boolean isAlive() {
+        Thread thread = acceptThread;
+        return !closed && !socket.isClosed() && thread != null && thread.isAlive();
+    }
+
+    public void start() { start(() -> {}); }
+
+    public synchronized void start(Runnable onFailure) {
+        if (closed || acceptThread != null) return;
+        acceptThread = new Thread(() -> acceptLoop(onFailure), "dlna-http");
+        acceptThread.setDaemon(true);
+        acceptThread.start();
+    }
+
+    private void acceptLoop(Runnable onFailure) {
+        SocketRetry retry = new SocketRetry("DLNA accept", log);
+        try {
             while (!closed) {
+                Socket client;
                 try {
-                    Socket client = socket.accept();
-                    try { workers.execute(() -> handle(client)); }
-                    catch (RejectedExecutionException busy) { if (!closed) log.accept("DLNA request rejected: " + busy); client.close(); }
-                } catch (IOException e) { if (!closed) log.accept("DLNA accept failed: " + e); }
+                    client = socket.accept();
+                } catch (IOException e) {
+                    if (closed || socket.isClosed() || !retry.retry(e)) break;
+                    continue;
+                }
+                retry.succeeded();
+                clients.add(client);
+                if (closed) {
+                    closeClient(client);
+                    break;
+                }
+                try {
+                    workers.execute(() -> {
+                        try { handle(client); }
+                        finally { clients.remove(client); }
+                    });
+                } catch (RejectedExecutionException busy) {
+                    closeClient(client);
+                    if (!closed) log.accept("DLNA request rejected: " + busy);
+                }
             }
-        }, "dlna-http");
-        t.setDaemon(true);
-        t.start();
+        } finally {
+            if (shutdown()) onFailure.run();
+        }
+    }
+
+    private void closeClient(Socket client) {
+        clients.remove(client);
+        try { client.close(); } catch (IOException ignored) { }
     }
 
     private void handle(Socket client) {
@@ -83,6 +137,7 @@ public final class HttpServer implements AutoCloseable {
             client.setSoTimeout(8000);
             Request r;
             try { r = read(client); } catch (Exception invalid) {
+                if (closed) return;
                 log.accept("DLNA request HTTP=400: " + invalid);
                 send(client, 400, Map.of(), "text/plain", "Bad request"); return;
             }
@@ -381,11 +436,20 @@ public final class HttpServer implements AutoCloseable {
         output.flush();
     }
 
-    @Override public void close() {
+    @Override public void close() { shutdown(); }
+
+    // Only the first closer owns cleanup. A deliberate close must never request a restart.
+    private synchronized boolean shutdown() {
+        if (closed) return false;
         closed = true;
+        if (acceptThread != null && acceptThread != Thread.currentThread()) acceptThread.interrupt();
         try { socket.close(); } catch (IOException e) { log.accept("DLNA listener close failed: " + e); }
         workers.shutdownNow();
+        // shutdownNow drops queued tasks, and interrupt alone cannot unblock a client read.
+        for (Socket client : clients) closeClient(client);
         events.shutdownNow();
         subscriptions.clear();
+        pendingPublish.clear();
+        return true;
     }
 }
