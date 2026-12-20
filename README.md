@@ -247,10 +247,8 @@ adb shell am start -n io.github.litecast/io.github.litecast.tv.HomeActivity
 
 **极米投影仪重启后，或者过一两分钟，手机就找不到轻投**
 部分极米固件（已在 Z9X 4K、Android 14、固件 v6.15.58 上确认）对第三方 App 有两处限制：
-- 开机时不启动第三方 App：每次重启后打开一次轻投，再按主页键退出。
-- 第三方 App 退到后台约 1 分钟就停掉它的服务：在电脑上用 adb 运行一次 `adb shell dumpsys deviceidle whitelist +io.github.litecast`，再打开一次轻投。重启后仍然有效。
-
-内存不足时，系统仍可能关掉轻投，重新打开一次就行。
+- 开机时不启动第三方 App，服务被系统关掉后也不会重新启动：在轻投的 设置 → 保持后台运行 里选 5 分钟，轻投就会定时检查并自动恢复。这个设置为极米 Z9X 开发，默认关闭。不想等就打开一次轻投，再按主页键退出。
+- 第三方 App 退到后台约 1 分钟就停掉它的服务：在电脑上用 adb 运行一次 `adb shell dumpsys deviceidle whitelist +io.github.litecast`，再打开一次轻投。重启后仍然有效，上面的自动恢复也需要它。
 
 **投屏了但电视没反应** — 看「第一次使用」第 2 步，开「显示在其他应用上层」，或者打开轻投点「回到投屏」。
 

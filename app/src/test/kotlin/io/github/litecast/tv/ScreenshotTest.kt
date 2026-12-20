@@ -82,7 +82,7 @@ class ScreenshotTest {
     @Test
     fun settings() = shot("settings") {
         SettingsContent(SettingsUi(receiverOn = true, dlna = true, boot = true, canPopUp = false, pin = false, version = "0.2.9",
-            ip = "192.168.1.20", networkType = android.net.ConnectivityManager.TYPE_WIFI),
+            ip = "192.168.1.20", networkType = android.net.ConnectivityManager.TYPE_WIFI, keepAliveMinutes = 5),
             {}, {}, {}, {}, {}, {}, {})
     }
 

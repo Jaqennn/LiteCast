@@ -96,6 +96,7 @@ import io.github.jqssun.airplay.discovery.AirPlayDiscoveryState
 import io.github.jqssun.airplay.observe
 import io.github.jqssun.airplay.ui.dpadFocus
 import io.github.jqssun.airplay.service.AirPlayService
+import io.github.litecast.KeepAliveJobService
 import io.github.litecast.LiteCast
 import io.github.litecast.dlna.DlnaRenderer
 import io.github.litecast.diagnostics.Diagnostics
@@ -534,6 +535,8 @@ internal data class SettingsUi(
     val name: String = LiteCast.DEFAULT_NAME,
     val ip: String = "",
     val networkType: Int? = null,
+    val keepAliveMinutes: Int = 0,
+    val needsBatteryExemption: Boolean = false,
 )
 
 @Composable
@@ -547,6 +550,7 @@ internal fun SettingsScreen(svc: AirPlayService?, onFeedback: () -> Unit, onBack
     val serverState = svc?.serverState.collectOr(AirPlayService.ServerState.STOPPED)
     val dlnaState = svc?.dlnaStatus.collectOr(DlnaRenderer.Status.STOPPED)
     val boot by remember { prefs.observe { this[Prefs.BOOT_AUTO_START] } }.collectAsState(prefs[Prefs.BOOT_AUTO_START])
+    val keepAlive by remember { prefs.observe { this[Prefs.KEEP_ALIVE_MINUTES] } }.collectAsState(prefs[Prefs.KEEP_ALIVE_MINUTES])
     val dlna by remember { prefs.observe { getBoolean(LiteCast.PREF_DLNA_ENABLED, true) } }.collectAsState(true)
     val pin by remember { prefs.observe { this[Prefs.REQUIRE_PIN] } }.collectAsState(prefs[Prefs.REQUIRE_PIN])
     val canPopUp by produceState(canDrawOverlays(context)) {
@@ -566,12 +570,15 @@ internal fun SettingsScreen(svc: AirPlayService?, onFeedback: () -> Unit, onBack
             pin = pin,
             version = LiteCast.versionName(context),
             popupPermissionRequired = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q,
+            keepAliveMinutes = keepAlive,
+            needsBatteryExemption = remember { KeepAliveJobService.needsBatteryExemption(context) },
         ),
         onToggleReceiver = { if (running) svc?.stopServer() else svc?.startServer() },
         onToggleDlna = { svc?.setDlnaEnabled(!dlna) ?: prefs.edit { putBoolean(LiteCast.PREF_DLNA_ENABLED, !dlna) } },
         onBack = onBack,
         onToggleLyrics = { prefs.edit { putBoolean(ONLINE_LYRICS_PREF, !lyrics) } },
         onToggleBoot = { prefs.edit { putBoolean(Prefs.BOOT_AUTO_START.key, !boot) } },
+        onCycleKeepAlive = { Prefs.KEEP_ALIVE_MINUTES.write(prefs, KeepAliveJobService.nextChoice(keepAlive)) },
         onPopUp = { openOverlaySettings(context) },
         onTogglePin = { prefs.edit { putBoolean(Prefs.REQUIRE_PIN.key, !pin) } },
         onAdvanced = { context.startActivity(Intent(context, MainActivity::class.java)) },
@@ -603,6 +610,7 @@ internal fun SettingsContent(
     onFeedback: () -> Unit = {},
     onToggleLyrics: () -> Unit = {},
     onBack: () -> Unit = {},
+    onCycleKeepAlive: () -> Unit = {},
 ) {
     val first = remember { FocusRequester() }
     val on = stringResource(R.string.lc_on)
@@ -634,6 +642,14 @@ internal fun SettingsContent(
                         toggleableState = ToggleableState(ui.onlineLyrics)
                     }, onClick = onToggleLyrics)
                 SettingRow(stringResource(R.string.lc_setting_boot), stringResource(R.string.lc_setting_boot_desc), flag(ui.boot), ui.boot, onClick = onToggleBoot)
+                val keepAliveOn = ui.keepAliveMinutes > 0
+                SettingRow(
+                    stringResource(R.string.lc_setting_keep_alive),
+                    stringResource(if (keepAliveOn && ui.needsBatteryExemption) R.string.lc_setting_keep_alive_exemption else R.string.lc_setting_keep_alive_desc),
+                    if (keepAliveOn) stringResource(R.string.lc_setting_keep_alive_minutes, ui.keepAliveMinutes) else off,
+                    keepAliveOn,
+                    onClick = onCycleKeepAlive,
+                )
                 val popupDesc = when {
                     !ui.popupPermissionRequired -> stringResource(R.string.lc_setting_popup_not_needed)
                     ui.canPopUp -> stringResource(R.string.lc_setting_popup_on)

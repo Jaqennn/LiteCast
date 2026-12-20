@@ -134,7 +134,7 @@ adb install -r LiteCast.apk
    adb shell appops set io.github.litecast APP_AUTO_START allow
    adb shell appops set io.github.litecast AUTO_START allow
    ```
-3. 极米（XGIMI）投影仪再运行下面几条。部分极米固件会把所有第三方 App 的前台服务当成普通后台服务，轻投退到后台约 1 分钟就会被系统停掉；加入电池优化白名单后不再因此停止。极米还会在开机时重置按包名设置的悬浮窗权限，所以要用 `--uid` 再设一次：
+3. 极米（XGIMI）投影仪再运行下面几条。部分极米固件会把所有第三方 App 的前台服务当成普通后台服务，轻投退到后台约 1 分钟就会被系统停掉；加入电池优化白名单后不再因此停止，下面「保持后台运行」的自动恢复也需要它。极米还会在开机时重置按包名设置的悬浮窗权限，所以要用 `--uid` 再设一次：
    ```
    adb shell dumpsys deviceidle whitelist +io.github.litecast
    adb shell appops set --uid io.github.litecast SYSTEM_ALERT_WINDOW allow
@@ -145,7 +145,12 @@ adb install -r LiteCast.apk
    ```
    adb shell am start -W -n io.github.litecast/io.github.litecast.tv.HomeActivity
    ```
-   输出里要有 `Status: ok`。启动过一次以后，轻投会在后台待命，电视重启后也会自己启动（部分极米投影仪除外，见「常见情况」）。
+   输出里要有 `Status: ok`。启动过一次以后，轻投会在后台待命，电视重启后也会自己启动。
+5. 极米投影仪再请用户在轻投的 设置 → 保持后台运行 里选 5 分钟，或者在轻投打开时运行：
+   ```
+   adb shell am broadcast -a io.github.jqssun.airplay.SET_SETTING -n io.github.litecast/io.github.jqssun.airplay.SettingsReceiver --es key keep_alive_minutes --es value 5
+   ```
+   输出里要有 `keep_alive_minutes=5`。
 
 ## 验收
 
@@ -170,7 +175,7 @@ adb shell appops get io.github.litecast SYSTEM_ALERT_WINDOW
 ## 常见情况
 
 - **手机上找不到电视**：手机和电视要在同一个局域网；路由器的「访客网络」「AP 隔离」会挡住发现；手机开着 VPN 时可能看不到；iPhone 上的视频 App 要在 设置 → 隐私与安全性 → 本地网络 里允许。装了乐播的电视上，手机列表可能要等几秒才出现轻投。
-- **极米投影仪重启后手机上找不到**：部分极米固件（已在 Z9X 4K、Android 14、固件 v6.15.58 上确认）不会为第三方 App 启动进程来接收开机广播，轻投的开机自启因此不生效，也没有可以打开的开关。告诉用户：每次重启后打开一次轻投，再按主页键退出即可。不要为此安装其他 App 或停用系统应用。
+- **极米投影仪重启后手机上找不到**：部分极米固件（已在 Z9X 4K、Android 14、固件 v6.15.58 上确认）不会为第三方 App 启动进程来接收开机广播，服务被系统关掉后也不会重新启动它。请用户在轻投的 设置 → 保持后台运行 里选 5 分钟（为极米 Z9X 开发，默认关闭），轻投会定时检查并自动恢复，所以重启后可能要等几分钟才出现；不想等就打开一次轻投，再按主页键退出。一直不出现时，确认第 6 步第 3 条成功了。不要为此安装其他 App 或停用系统应用。
 - **极米投影仪刚打开轻投时能找到，过一两分钟就找不到**：确认第 6 步第 3 条成功了，再打开一次轻投。
 - **投屏了但电视没反应**：确认第 6 步第 1 条成功了；或者请用户先打开轻投再投。
 - **列表里有两个电视名字**：默认名为「轻投」的是本应用，另一个是电视自带的投屏。不要替用户停用自带的投屏；用户自己想停用时，告诉他在 设置 → 应用 里找。

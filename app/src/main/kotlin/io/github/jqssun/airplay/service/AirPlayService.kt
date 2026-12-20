@@ -1002,6 +1002,7 @@ open class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener
             Diagnostics.endStartup()
         }
         if (isReceiverActive) {
+            io.github.litecast.KeepAliveJobService.markStarted(this)
             _promoteReceiverToForeground(ensureServiceStarted)
         } else {
             wakeLock?.takeIf { it.isHeld }?.release()

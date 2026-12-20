@@ -76,6 +76,8 @@ object Prefs {
     val SERVER_PORT = int("server_port", 7000, 1..65535, restart = true)
     val AUTO_START = bool("auto_start", true)
     val BOOT_AUTO_START = bool("boot_auto_start", true)
+    /** LiteCast: minutes between KeepAliveJobService checks, 0 = off */
+    val KEEP_ALIVE_MINUTES = int("keep_alive_minutes", 0, 0..1440)
     val RUN_IN_BACKGROUND = bool("run_in_background", true)
     val H265 = tri("h265", restart = true)
     val ENFORCE_SDR = bool("enforce_sdr", true, restart = true)
