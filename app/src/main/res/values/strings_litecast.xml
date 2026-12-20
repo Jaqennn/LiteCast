@@ -47,6 +47,10 @@
     <string name="lc_setting_dlna_desc">Lets the TV / Cast button inside video apps find this TV</string>
     <string name="lc_setting_boot">Start with the TV</string>
     <string name="lc_setting_boot_desc">Be ready after a restart without opening the app</string>
+    <string name="lc_setting_keep_alive">Keep LiteCast running</string>
+    <string name="lc_setting_keep_alive_desc">Made for the XGIMI Z9X, whose system closes background apps. Checks regularly and starts receiving again</string>
+    <string name="lc_setting_keep_alive_minutes">%1$d min</string>
+    <string name="lc_setting_keep_alive_exemption">Android may block the recovery: LiteCast needs a battery optimization exemption, see the XGIMI entry in the README</string>
     <string name="lc_setting_popup">Pop up when a cast starts</string>
     <string name="lc_setting_popup_on">Allowed</string>
     <string name="lc_setting_popup_off">Not allowed yet — opens the system setting</string>

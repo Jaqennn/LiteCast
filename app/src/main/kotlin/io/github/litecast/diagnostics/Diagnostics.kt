@@ -1,9 +1,13 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
 package io.github.litecast.diagnostics
 
+import android.app.ActivityManager
+import android.app.ApplicationExitInfo
 import android.content.Context
 import android.os.Build
+import android.system.OsConstants
 import android.util.AtomicFile
+import androidx.annotation.RequiresApi
 import io.github.litecast.DeviceInfo
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -72,8 +76,11 @@ object Diagnostics {
         current.value = read()
         val interrupted = preferences.getString("startup_stage", null)
         if (interrupted != null) {
-            record("LC-START-INTERRUPTED", interrupted,
-                "Previous startup did not finish. No crash stack was captured; the process may have crashed or been ended by the system/user.", true)
+            // A low-memory kill during startup is not a crash and must not block later starts
+            if (!endedByLowMemory(app, preferences.getLong("startup_time", 0L))) {
+                record("LC-START-INTERRUPTED", interrupted,
+                    "Previous startup did not finish. No crash stack was captured; the process may have crashed or been ended by the system/user.", true)
+            }
             endStartup()
         }
         // Preserve the previous process trail before the new receiver starts appending.
@@ -162,11 +169,28 @@ object Diagnostics {
     fun beginStartup(at: String) {
         stage = at
         // Synchronous: a native crash cannot run the Java uncaught exception handler.
-        preferences.edit().putString("startup_stage", at).commit()
+        preferences.edit().putString("startup_stage", at).putLong("startup_time", System.currentTimeMillis()).commit()
     }
 
+    /** Android 11+ records why a process ended. Unknown causes still count as a failed startup. */
+    private fun endedByLowMemory(context: Context, startedAt: Long): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R || startedAt == 0L) return false
+        return runCatching {
+            val manager = context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+            manager.getHistoricalProcessExitReasons(null, 0, 5)
+                .firstOrNull { it.processName == context.packageName && it.timestamp >= startedAt }
+                ?.let { isLowMemoryKill(it.reason, it.status, ActivityManager.isLowMemoryKillReportSupported()) }
+        }.getOrNull() ?: false
+    }
+
+    /** Only devices that cannot report low-memory kills show them as a plain SIGKILL. */
+    @RequiresApi(Build.VERSION_CODES.R)
+    internal fun isLowMemoryKill(reason: Int, status: Int, reportSupported: Boolean): Boolean =
+        reason == ApplicationExitInfo.REASON_LOW_MEMORY ||
+            (!reportSupported && reason == ApplicationExitInfo.REASON_SIGNALED && status == OsConstants.SIGKILL)
+
     fun endStartup() {
-        preferences.edit().remove("startup_stage").commit()
+        preferences.edit().remove("startup_stage").remove("startup_time").commit()
         stage = "receiver runtime"
     }
 

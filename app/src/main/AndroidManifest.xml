@@ -103,6 +103,12 @@
             </intent-filter>
         </receiver>
 
+        <!-- LiteCast: optional check that brings the receiver back after a blocked boot start or a kill -->
+        <service
+            android:name="io.github.litecast.KeepAliveJobService"
+            android:exported="false"
+            android:permission="android.permission.BIND_JOB_SERVICE" />
+
         <receiver
             android:name=".SettingsReceiver"
             android:exported="true"

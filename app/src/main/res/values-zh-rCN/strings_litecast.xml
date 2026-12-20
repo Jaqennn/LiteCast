@@ -46,6 +46,10 @@
     <string name="lc_setting_dlna_desc">让视频 App 里的 TV / 投屏 按钮找到这台电视</string>
     <string name="lc_setting_boot">开机自动启动</string>
     <string name="lc_setting_boot_desc">电视重启后不用打开应用也能投屏</string>
+    <string name="lc_setting_keep_alive">保持后台运行</string>
+    <string name="lc_setting_keep_alive_desc">为极米 Z9X 开发：系统关掉轻投后，定时检查并自动恢复接收</string>
+    <string name="lc_setting_keep_alive_minutes">%1$d 分钟</string>
+    <string name="lc_setting_keep_alive_exemption">系统可能会拦截自动恢复，需要把轻投加入电池优化白名单，见 README 里的极米说明</string>
     <string name="lc_setting_popup">投屏时自动弹出画面</string>
     <string name="lc_setting_popup_on">已允许</string>
     <string name="lc_setting_popup_off">还没有允许，点击打开系统设置</string>

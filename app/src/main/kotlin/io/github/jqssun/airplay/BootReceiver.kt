@@ -18,18 +18,30 @@ class BootReceiver : BroadcastReceiver() {
 
         val prefs = context.getSharedPreferences(Prefs.NAME, Context.MODE_PRIVATE)
         if (!prefs[Prefs.BOOT_AUTO_START]) return
-        if (!prefs.getBoolean(LiteCast.PREF_RECEIVER_ENABLED, true)) return
-        if (Diagnostics.needsRecovery()) return
-        if (!context.hasLocalNetwork()) return
+        startReceiver(context)
+    }
 
-        val serviceIntent = Intent(context, AirPlayService::class.java)
-            .setAction(AirPlayService.ACTION_START_SERVER)
-        try {
-            ContextCompat.startForegroundService(context, serviceIntent)
-        } catch (e: IllegalStateException) {
-            Log.w("BootReceiver", "background start blocked; open the app once", e)
-        } catch (e: SecurityException) {
-            Log.w("BootReceiver", "background start not permitted", e)
+    companion object {
+        /**
+         * LiteCast: shared with KeepAliveJobService; never overrides a receiver the user turned off.
+         * [background] marks a recovery the system may refuse, which is not a fault to report.
+         */
+        fun startReceiver(context: Context, background: Boolean = false) {
+            val prefs = context.getSharedPreferences(Prefs.NAME, Context.MODE_PRIVATE)
+            if (!prefs.getBoolean(LiteCast.PREF_RECEIVER_ENABLED, true)) return
+            if (Diagnostics.needsRecovery()) return
+            if (!context.hasLocalNetwork()) return
+
+            val serviceIntent = Intent(context, AirPlayService::class.java)
+                .setAction(AirPlayService.ACTION_START_SERVER)
+                .putExtra(AirPlayService.EXTRA_BACKGROUND_RECOVERY, background)
+            try {
+                ContextCompat.startForegroundService(context, serviceIntent)
+            } catch (e: IllegalStateException) {
+                Log.w("BootReceiver", "background start blocked; open the app once", e)
+            } catch (e: SecurityException) {
+                Log.w("BootReceiver", "background start not permitted", e)
+            }
         }
     }
 }
