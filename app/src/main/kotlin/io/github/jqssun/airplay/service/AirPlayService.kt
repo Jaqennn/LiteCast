@@ -908,19 +908,19 @@ open class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener
         // LiteCast (after sony-airplay-tv): a TV receiver must come back after the system reclaims it
         if (intent?.action == ACTION_START_SERVER ||
             (intent == null && prefs.getBoolean(LiteCast.PREF_RECEIVER_ENABLED, true))) {
-            // Android 12+ can refuse a foreground start after a sticky restart; give up quietly
+            // Android 12+ can refuse a foreground start after a sticky restart or from a background check; give up quietly
             // instead of crash-looping (the receiver comes back when the app or the TV starts)
-            val isStickyRestart = intent == null
+            val mayBeRefused = intent == null || intent.getBooleanExtra(EXTRA_BACKGROUND_RECOVERY, false)
             try {
                 promoteToForeground()
             } catch (e: IllegalStateException) {
                 log("Foreground start refused: ${e.message}")
-                if (!isStickyRestart) Diagnostics.record("LC-SERVICE-START", "foreground service", e)
+                if (!mayBeRefused) Diagnostics.record("LC-SERVICE-START", "foreground service", e)
                 stopSelf(startId)
                 return START_NOT_STICKY
             } catch (e: SecurityException) {
                 log("Foreground start refused: ${e.message}")
-                if (!isStickyRestart) Diagnostics.record("LC-SERVICE-START", "foreground service", e)
+                if (!mayBeRefused) Diagnostics.record("LC-SERVICE-START", "foreground service", e)
                 stopSelf(startId)
                 return START_NOT_STICKY
             }
@@ -2710,6 +2710,8 @@ open class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener
         const val ACTION_NEXT = "io.github.jqssun.airplay.NEXT"
         const val ACTION_PREV = "io.github.jqssun.airplay.PREV"
         const val ACTION_START_SERVER = "io.github.jqssun.airplay.START_SERVER"
+        /** LiteCast: set by KeepAliveJobService */
+        const val EXTRA_BACKGROUND_RECOVERY = "io.github.litecast.BACKGROUND_RECOVERY"
         // shared with dpad/double-tap seeks
         const val VIDEO_SEEK_STEP_MS = 10_000L
 

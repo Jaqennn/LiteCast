@@ -77,7 +77,7 @@ object Diagnostics {
         val interrupted = preferences.getString("startup_stage", null)
         if (interrupted != null) {
             // A low-memory kill during startup is not a crash and must not block later starts
-            if (!endedBySystem(app, preferences.getLong("startup_time", 0L))) {
+            if (!endedByLowMemory(app, preferences.getLong("startup_time", 0L))) {
                 record("LC-START-INTERRUPTED", interrupted,
                     "Previous startup did not finish. No crash stack was captured; the process may have crashed or been ended by the system/user.", true)
             }
@@ -173,21 +173,21 @@ object Diagnostics {
     }
 
     /** Android 11+ records why a process ended. Unknown causes still count as a failed startup. */
-    private fun endedBySystem(context: Context, startedAt: Long): Boolean {
+    private fun endedByLowMemory(context: Context, startedAt: Long): Boolean {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R || startedAt == 0L) return false
         return runCatching {
             val manager = context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
             manager.getHistoricalProcessExitReasons(null, 0, 5)
                 .firstOrNull { it.processName == context.packageName && it.timestamp >= startedAt }
-                ?.let { isSystemKill(it.reason, it.status) }
+                ?.let { isLowMemoryKill(it.reason, it.status, ActivityManager.isLowMemoryKillReportSupported()) }
         }.getOrNull() ?: false
     }
 
-    /** Where the kernel cannot report low-memory kills, they appear as a plain SIGKILL. */
+    /** Only devices that cannot report low-memory kills show them as a plain SIGKILL. */
     @RequiresApi(Build.VERSION_CODES.R)
-    internal fun isSystemKill(reason: Int, status: Int): Boolean =
+    internal fun isLowMemoryKill(reason: Int, status: Int, reportSupported: Boolean): Boolean =
         reason == ApplicationExitInfo.REASON_LOW_MEMORY ||
-            (reason == ApplicationExitInfo.REASON_SIGNALED && status == OsConstants.SIGKILL)
+            (!reportSupported && reason == ApplicationExitInfo.REASON_SIGNALED && status == OsConstants.SIGKILL)
 
     fun endStartup() {
         preferences.edit().remove("startup_stage").remove("startup_time").commit()

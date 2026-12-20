@@ -3,14 +3,17 @@ package io.github.litecast
 
 import android.app.ActivityManager
 import android.app.Application
+import android.app.job.JobScheduler
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.os.Looper
 import android.provider.Settings
 import androidx.test.core.app.ApplicationProvider
 import io.github.jqssun.airplay.BootReceiver
 import io.github.jqssun.airplay.Prefs
 import io.github.jqssun.airplay.service.AirPlayService
+import java.time.Duration
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -37,7 +40,7 @@ class KeepAliveJobServiceTest {
     }
 
     private fun setBootCount(n: Int) = Settings.Global.putInt(app.contentResolver, Settings.Global.BOOT_COUNT, n)
-    private fun setMinutes(n: Int) = Prefs.KEEP_ALIVE_MINUTES.write(prefs, n).also { shadowOf(android.os.Looper.getMainLooper()).idle() }
+    private fun setMinutes(n: Int) = Prefs.KEEP_ALIVE_MINUTES.write(prefs, n).also { shadowOf(Looper.getMainLooper()).idle() }
     private fun runJob() = Robolectric.buildService(KeepAliveJobService::class.java).create().get().onStartJob(null)
 
     private fun assertReceiverStarted() {
@@ -91,10 +94,20 @@ class KeepAliveJobServiceTest {
         assertFalse(KeepAliveJobService.pending(app).isEmpty())
     }
 
+    @Test fun sameServiceOfAnotherAppIsNotMistakenForOurs() {
+        setMinutes(5)
+        val manager = app.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+        shadowOf(manager).setServices(listOf(ActivityManager.RunningServiceInfo().apply {
+            service = ComponentName("io.github.jqssun.airplay", AirPlayService::class.java.name); foreground = true; pid = 1
+        }))
+        assertTrue(runJob())
+        assertReceiverStarted()
+    }
+
     @Test fun receivingTurnedOffIsHonoured() {
         setMinutes(5)
         prefs.edit().putBoolean(LiteCast.PREF_RECEIVER_ENABLED, false).commit()
-        runJob()
+        assertFalse(runJob())
         assertNothingStarted()
     }
 
@@ -106,6 +119,52 @@ class KeepAliveJobServiceTest {
         assertReceiverStarted()
         setBootCount(8)
         assertFalse(runJob())
+        assertNothingStarted()
+    }
+
+    @Test @Config(sdk = [23]) fun withoutABootCounterBootStartOffIsHonoured() {
+        setMinutes(5)
+        KeepAliveJobService.markStarted(app)
+        Prefs.BOOT_AUTO_START.write(prefs, false)
+        assertFalse(runJob())
+        assertNothingStarted()
+        Prefs.BOOT_AUTO_START.write(prefs, true)
+        runJob()
+        assertReceiverStarted()
+    }
+
+    @Test fun missingBootCounterIsTreatedAsUnknown() {
+        setMinutes(5)
+        setBootCount(0)
+        KeepAliveJobService.markStarted(app)
+        Prefs.BOOT_AUTO_START.write(prefs, false)
+        assertFalse(runJob())
+        assertNothingStarted()
+    }
+
+    @Test fun failedSchedulingIsRetriedByJobScheduler() {
+        setMinutes(5)
+        val scheduler = app.getSystemService(Context.JOB_SCHEDULER_SERVICE) as JobScheduler
+        shadowOf(scheduler).failOnJob(KeepAliveJobService.JOB_A)
+        val service = Robolectric.buildService(KeepAliveJobService::class.java).create().get()
+        assertTrue(service.onStartJob(null))
+        assertReceiverStarted()
+        assertTrue(service.onStopJob(null))
+        assertTrue(service.onStartJob(null))
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(21))
+        assertTrue(shadowOf(service).isJobFinished)
+        assertTrue(shadowOf(service).isRescheduleNeeded)
+    }
+
+    @Test fun failedSchedulingIsRetriedEvenWhenNothingNeedsStarting() {
+        setMinutes(5)
+        prefs.edit().putBoolean(LiteCast.PREF_RECEIVER_ENABLED, false).commit()
+        val scheduler = app.getSystemService(Context.JOB_SCHEDULER_SERVICE) as JobScheduler
+        shadowOf(scheduler).failOnJob(KeepAliveJobService.JOB_A)
+        val service = Robolectric.buildService(KeepAliveJobService::class.java).create().get()
+        assertTrue(service.onStartJob(null))
+        shadowOf(Looper.getMainLooper()).idle()
+        assertTrue(shadowOf(service).isRescheduleNeeded)
         assertNothingStarted()
     }
 

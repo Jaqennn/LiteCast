@@ -13,16 +13,23 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [30])
 class StartupExitReasonTest {
+    private fun lowMemory(reason: Int, status: Int, reportSupported: Boolean = false) =
+        Diagnostics.isLowMemoryKill(reason, status, reportSupported)
+
     @Test fun lowMemoryKillsAreNotCrashes() {
-        assertTrue(Diagnostics.isSystemKill(ApplicationExitInfo.REASON_LOW_MEMORY, 0))
-        assertTrue(Diagnostics.isSystemKill(ApplicationExitInfo.REASON_SIGNALED, OsConstants.SIGKILL))
+        for (supported in listOf(true, false)) assertTrue(lowMemory(ApplicationExitInfo.REASON_LOW_MEMORY, 0, supported))
+    }
+
+    @Test fun plainSigkillOnlyCountsWhereLowMemoryCannotBeReported() {
+        assertTrue(lowMemory(ApplicationExitInfo.REASON_SIGNALED, OsConstants.SIGKILL, reportSupported = false))
+        assertFalse(lowMemory(ApplicationExitInfo.REASON_SIGNALED, OsConstants.SIGKILL, reportSupported = true))
     }
 
     @Test fun crashesStillRequireRecovery() {
-        assertFalse(Diagnostics.isSystemKill(ApplicationExitInfo.REASON_CRASH, 0))
-        assertFalse(Diagnostics.isSystemKill(ApplicationExitInfo.REASON_CRASH_NATIVE, OsConstants.SIGSEGV))
-        assertFalse(Diagnostics.isSystemKill(ApplicationExitInfo.REASON_SIGNALED, OsConstants.SIGABRT))
-        assertFalse(Diagnostics.isSystemKill(ApplicationExitInfo.REASON_ANR, 0))
-        assertFalse(Diagnostics.isSystemKill(ApplicationExitInfo.REASON_UNKNOWN, 0))
+        assertFalse(lowMemory(ApplicationExitInfo.REASON_CRASH, 0))
+        assertFalse(lowMemory(ApplicationExitInfo.REASON_CRASH_NATIVE, OsConstants.SIGSEGV))
+        assertFalse(lowMemory(ApplicationExitInfo.REASON_SIGNALED, OsConstants.SIGABRT))
+        assertFalse(lowMemory(ApplicationExitInfo.REASON_ANR, 0))
+        assertFalse(lowMemory(ApplicationExitInfo.REASON_UNKNOWN, 0))
     }
 }

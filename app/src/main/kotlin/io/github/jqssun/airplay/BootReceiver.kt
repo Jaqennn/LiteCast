@@ -22,8 +22,11 @@ class BootReceiver : BroadcastReceiver() {
     }
 
     companion object {
-        /** LiteCast: shared with KeepAliveJobService; never overrides a receiver the user turned off. */
-        fun startReceiver(context: Context) {
+        /**
+         * LiteCast: shared with KeepAliveJobService; never overrides a receiver the user turned off.
+         * [background] marks a recovery the system may refuse, which is not a fault to report.
+         */
+        fun startReceiver(context: Context, background: Boolean = false) {
             val prefs = context.getSharedPreferences(Prefs.NAME, Context.MODE_PRIVATE)
             if (!prefs.getBoolean(LiteCast.PREF_RECEIVER_ENABLED, true)) return
             if (Diagnostics.needsRecovery()) return
@@ -31,6 +34,7 @@ class BootReceiver : BroadcastReceiver() {
 
             val serviceIntent = Intent(context, AirPlayService::class.java)
                 .setAction(AirPlayService.ACTION_START_SERVER)
+                .putExtra(AirPlayService.EXTRA_BACKGROUND_RECOVERY, background)
             try {
                 ContextCompat.startForegroundService(context, serviceIntent)
             } catch (e: IllegalStateException) {

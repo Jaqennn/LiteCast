@@ -34,23 +34,33 @@ import io.github.jqssun.airplay.service.AirPlayService
  */
 class KeepAliveJobService : JobService() {
     private val handler = Handler(Looper.getMainLooper())
+    private var nextScheduled = true
 
     override fun onStartJob(params: JobParameters?): Boolean {
         val prefs = getSharedPreferences(Prefs.NAME, Context.MODE_PRIVATE)
         val minutes = prefs[Prefs.KEEP_ALIVE_MINUTES]
         if (minutes == 0) return false
         // First, so that being killed during this check does not break the chain
-        schedule(this, if (params?.jobId == JOB_A) JOB_B else JOB_A, minutes)
-        if (!shouldRun(this, prefs) || isReceiverRunning(this)) return false
-        BootReceiver.startReceiver(this)
+        nextScheduled = schedule(this, if (params?.jobId == JOB_A) JOB_B else JOB_A, minutes)
+        if (!shouldRun(this, prefs) || isReceiverRunning(this)) {
+            if (nextScheduled) return false
+            finish(params, 0L)
+            return true
+        }
+        BootReceiver.startReceiver(this, background = true)
         // A running job protects the process; without it the app can be killed while AirPlay starts
-        handler.postDelayed({ jobFinished(params, false) }, STARTUP_MS)
+        finish(params, STARTUP_MS)
         return true
+    }
+
+    /** Without a next check, JobScheduler retries this one with its own backoff. */
+    private fun finish(params: JobParameters?, delayMs: Long) {
+        handler.postDelayed({ jobFinished(params, !nextScheduled) }, delayMs)
     }
 
     override fun onStopJob(params: JobParameters?): Boolean {
         handler.removeCallbacksAndMessages(null)
-        return false
+        return !nextScheduled
     }
 
     companion object {
@@ -77,13 +87,20 @@ class KeepAliveJobService : JobService() {
             ensureScheduled(context)
         }
 
-        /** With "Start with the TV" off, only recover a receiver that already ran since this boot. */
-        internal fun shouldRun(context: Context, prefs: SharedPreferences): Boolean =
-            prefs[Prefs.BOOT_AUTO_START] || prefs.getInt(PREF_STARTED_BOOT, -1) == bootCount(context)
+        /**
+         * With "Start with the TV" off, only recover a receiver that already ran since this boot. When
+         * the boot cannot be identified, leave it off rather than start it against the setting.
+         */
+        internal fun shouldRun(context: Context, prefs: SharedPreferences): Boolean {
+            if (!prefs.getBoolean(LiteCast.PREF_RECEIVER_ENABLED, true)) return false
+            if (prefs[Prefs.BOOT_AUTO_START]) return true
+            val boot = bootCount(context) ?: return false
+            return prefs.getInt(PREF_STARTED_BOOT, -1) == boot
+        }
 
         fun markStarted(context: Context) {
             val prefs = context.getSharedPreferences(Prefs.NAME, Context.MODE_PRIVATE)
-            val boot = bootCount(context)
+            val boot = bootCount(context) ?: return
             if (prefs.getInt(PREF_STARTED_BOOT, -1) != boot) prefs.edit { putInt(PREF_STARTED_BOOT, boot) }
         }
 
@@ -94,27 +111,34 @@ class KeepAliveJobService : JobService() {
         internal fun pending(context: Context): List<JobInfo> =
             runCatching { scheduler(context).allPendingJobs.filter { it.id == JOB_A || it.id == JOB_B } }.getOrDefault(emptyList())
 
-        private fun schedule(context: Context, id: Int, minutes: Int) {
-            try {
+        private fun schedule(context: Context, id: Int, minutes: Int): Boolean {
+            val scheduled = try {
                 scheduler(context).schedule(
                     JobInfo.Builder(id, ComponentName(context, KeepAliveJobService::class.java))
                         .setMinimumLatency(minutes * 60_000L)
                         .setPersisted(true)
                         .build()
-                )
+                ) == JobScheduler.RESULT_SUCCESS
             } catch (e: RuntimeException) {
                 Log.w(TAG, "could not schedule", e)
+                false
             }
+            if (!scheduled) Log.w(TAG, "the next check was not scheduled")
+            return scheduled
         }
 
         private fun scheduler(context: Context) = context.getSystemService(Context.JOB_SCHEDULER_SERVICE) as JobScheduler
 
-        private fun bootCount(context: Context): Int =
-            Settings.Global.getInt(context.contentResolver, Settings.Global.BOOT_COUNT, 0)
+        /** Null before Android 7, and wherever the counter is missing. */
+        private fun bootCount(context: Context): Int? =
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) null
+            else Settings.Global.getInt(context.contentResolver, Settings.Global.BOOT_COUNT, 0).takeIf { it > 0 }
 
         @Suppress("DEPRECATION") // still returns the app's own services
-        private fun isReceiverRunning(context: Context): Boolean =
-            (context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager).getRunningServices(Int.MAX_VALUE)
-                .any { it.service.className == AirPlayService::class.java.name && it.foreground && it.pid != 0 }
+        private fun isReceiverRunning(context: Context): Boolean {
+            val receiver = ComponentName(context, AirPlayService::class.java)
+            return (context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager).getRunningServices(Int.MAX_VALUE)
+                .any { it.service == receiver && it.foreground && it.pid != 0 }
+        }
     }
 }
