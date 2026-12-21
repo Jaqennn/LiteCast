@@ -71,4 +71,26 @@ class AudioRecoveryTest {
         assertEquals(2, failures)
         assertFalse(recovery.pending)
     }
+
+    @Test fun retainedBufferPreservesSplitParamSetsAndStopsAppendingAfterOverflow() {
+        val tasks = ArrayDeque<() -> Unit>()
+        var replayed = emptyList<String>()
+        val recovery = VideoStartRecovery<String>(
+            schedule = { _, task -> tasks.add(task) },
+            recover = { replayed = it },
+            failedAttempt = {},
+            exhausted = { fail("should not exhaust") },
+            maxBytes = 10,
+        )
+        recovery.retain("sps_pps", size = 3, hasParamSet = true, hasIdrSlice = false)
+        recovery.retain("bare_idr", size = 4, hasParamSet = false, hasIdrSlice = true)
+        recovery.retain("p1", size = 2, hasParamSet = false, hasIdrSlice = false)
+        // Overflows maxBytes (9 + 3 > 10); subsequent tiny p3 must also be dropped to avoid a gap.
+        recovery.retain("p2_big", size = 3, hasParamSet = false, hasIdrSlice = false)
+        recovery.retain("p3_tiny", size = 1, hasParamSet = false, hasIdrSlice = false)
+
+        assertTrue(recovery.beginFromRetained(50L))
+        tasks.removeFirst().invoke()
+        assertEquals(listOf("sps_pps", "bare_idr", "p1"), replayed)
+    }
 }

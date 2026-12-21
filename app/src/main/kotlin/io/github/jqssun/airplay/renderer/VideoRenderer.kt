@@ -98,27 +98,41 @@ class VideoRenderer(ctx: Context) {
     }
     internal var testSurfaceProvider: (() -> Surface?)? = null
     internal var testCandidateProvider: ((mime: String, h265: Boolean, swOnly: Boolean) -> VideoCodecCandidate?)? = null
+    internal var testScheduler: ((delayMs: Long, task: () -> Unit) -> Unit)? = null
+
+    private fun _scheduleLocked(delayMs: Long, sid: Long, task: () -> Unit) {
+        val guarded = {
+            synchronized(lock) {
+                if (!teardownRequested && activeSessionId == sid) task()
+            }
+        }
+        val custom = testScheduler
+        if (custom != null) {
+            custom(delayMs, guarded)
+        } else {
+            retryExecutor.schedule(guarded, delayMs, java.util.concurrent.TimeUnit.MILLISECONDS)
+        }
+    }
 
     private val recovery = VideoStartRecovery<PendingFrame>(
-        schedule = { delay, task ->
-            val scheduledSid = activeSessionId
-            retryExecutor.schedule({
-                synchronized(lock) {
-                    if (!teardownRequested && activeSessionId == scheduledSid) task()
-                }
-            }, delay, java.util.concurrent.TimeUnit.MILLISECONDS)
-        },
+        schedule = { delay, task -> _scheduleLocked(delay, activeSessionId, task) },
         recover = { frames ->
             stageCallback?.invoke("video.decoder.retry")
             startCodec(frames.first().h265)
             check(codec != null) { "video surface unavailable" }
             for (frame in frames) {
+                check(!teardownRequested) { "session torn down during recovery" }
                 check(_feedToCodec(frame.data, frame.ptsNs)) { "retry input queue full" }
                 drainOutput()
             }
             stageCallback?.invoke("video.decoder.recovered")
         },
-        failedAttempt = { stopCodec() },
+        failedAttempt = {
+            val hadFirstFrame = firstOutputEmitted
+            val wasSw = currentCodecIsSw
+            stopCodec()
+            _noteHwPreFrameError(wasSw, hadFirstFrame)
+        },
         exhausted = {
             stageCallback?.invoke("video.decoder.retry-exhausted")
             diagnosticCallback?.invoke("video.codec.error stage=recovery-exhausted size=${videoWidth}x${videoHeight} sid=$activeSessionId")
@@ -128,6 +142,7 @@ class VideoRenderer(ctx: Context) {
             Log.w(TAG, "Video recovery attempt failed", e)
             _emitCodecError("recovery", e)
         },
+        nextDelayMs = { if (forceSoftwareForSession) SW_REPLAY_DELAY_MS else HW_REPLAY_DELAY_MS },
     )
     val selector = DecoderSelector(ctx)
     private var avcDecoder: MediaCodecInfo? = null
@@ -402,14 +417,38 @@ class VideoRenderer(ctx: Context) {
         _updateStats(data.size)
         if (videoWidth == 0 || videoHeight == 0) return
 
-        if (recovery.pending && isH265 != currentH265) recovery.cancel()
+        if (isH265 != currentH265 && (recovery.pending || recovery.hasRetainedKeyframe())) {
+            recovery.cancel()
+        }
+        val flags = MirrorFrameGate.classifyAnnexB(data, isH265)
+        val hasParams = (flags and MirrorFrameGate.FLAG_PARAM_SET) != 0
+        val hasIdr = (flags and MirrorFrameGate.FLAG_IDR) != 0
+        val hasKeyframeOrConfig = hasParams || hasIdr
+
         if (recovery.pending) {
-            recovery.append(PendingFrame(data, ntpTimeNs, isH265), data.size)
-            return
+            if (recovery.isRetainedMode && hasIdr) {
+                recovery.yieldPendingToFreshKeyframe()
+            } else {
+                val frame = PendingFrame(data.copyOf(), ntpTimeNs, isH265)
+                if (hasKeyframeOrConfig) {
+                    recovery.retain(frame, data.size, hasParamSet = hasParams, hasIdrSlice = hasIdr)
+                } else {
+                    recovery.append(frame, data.size)
+                }
+                return
+            }
+        }
+        if (!firstOutputEmitted) {
+            recovery.retain(
+                PendingFrame(data.copyOf(), ntpTimeNs, isH265),
+                data.size,
+                hasParamSet = hasParams,
+                hasIdrSlice = hasIdr,
+            )
         }
         if (codec == null || isH265 != currentH265) {
             // a stale reference frame decodes to corruption, so wait for a keyframe to (re)start
-            if (!_isKeyframe(data, isH265)) {
+            if (!hasKeyframeOrConfig) {
                 if (codec != null) stopCodec()
                 return
             }
@@ -426,7 +465,9 @@ class VideoRenderer(ctx: Context) {
                     _emitCodecError("startup", e)
                     stopCodec()
                     stageCallback?.invoke("video.decoder.retry-scheduled")
-                    recovery.begin(PendingFrame(data, ntpTimeNs, isH265), data.size)
+                    if (!recovery.beginFromRetained(VideoStartRecovery.DEFAULT_RETRY_DELAY_MS)) {
+                        recovery.begin(PendingFrame(data.copyOf(), ntpTimeNs, isH265), data.size)
+                    }
                     return
                 }
             }
@@ -437,12 +478,7 @@ class VideoRenderer(ctx: Context) {
         }
     }
 
-    private fun _resetAfterDecodeError(e: Exception) {
-        val hadFirstFrame = firstOutputEmitted
-        val wasSw = currentCodecIsSw
-        Log.w(TAG, "Codec error, resetting (codec=$codecName firstFrame=$hadFirstFrame sw=$wasSw)", e)
-        _emitCodecError("decode", e, extra = "firstFrame=$hadFirstFrame sw=$wasSw")
-        stopCodec()
+    private fun _noteHwPreFrameError(wasSw: Boolean, hadFirstFrame: Boolean) {
         if (!wasSw && !hadFirstFrame) {
             consecutiveHwPreFrameErrors++
             // Resolve the software candidate inside the guarded startCodec path.
@@ -454,6 +490,18 @@ class VideoRenderer(ctx: Context) {
                         "size=${videoWidth}x${videoHeight} sid=$activeSessionId"
                 )
             }
+        }
+    }
+
+    private fun _resetAfterDecodeError(e: Exception) {
+        val hadFirstFrame = firstOutputEmitted
+        val wasSw = currentCodecIsSw
+        Log.w(TAG, "Codec error, resetting (codec=$codecName firstFrame=$hadFirstFrame sw=$wasSw)", e)
+        _emitCodecError("decode", e, extra = "firstFrame=$hadFirstFrame sw=$wasSw")
+        stopCodec()
+        _noteHwPreFrameError(wasSw, hadFirstFrame)
+        if (!wasSw && !hadFirstFrame && recovery.hasRetainedKeyframe()) {
+            recovery.beginFromRetained(if (forceSoftwareForSession) SW_REPLAY_DELAY_MS else HW_REPLAY_DELAY_MS)
         }
     }
 
@@ -489,17 +537,15 @@ class VideoRenderer(ctx: Context) {
     // A static screen may send just one IDR. The synchronous zero-timeout drain can run
     // before the decoder produces that frame, with no subsequent input to drive another drain.
     private fun _awaitFirstOutput(expected: VideoCodecHandle, sid: Long, remaining: Int) {
-        retryExecutor.schedule({
-            synchronized(lock) {
-                if (teardownRequested || activeSessionId != sid || codec !== expected || firstOutputEmitted) return@synchronized
-                try {
-                    drainOutput()
-                    if (!firstOutputEmitted && remaining > 1) _awaitFirstOutput(expected, sid, remaining - 1)
-                } catch (e: Exception) {
-                    _resetAfterDecodeError(e)
-                }
+        _scheduleLocked(20L, sid) {
+            if (codec !== expected || firstOutputEmitted) return@_scheduleLocked
+            try {
+                drainOutput()
+                if (!firstOutputEmitted && remaining > 1) _awaitFirstOutput(expected, sid, remaining - 1)
+            } catch (e: Exception) {
+                _resetAfterDecodeError(e)
             }
-        }, 20L, java.util.concurrent.TimeUnit.MILLISECONDS)
+        }
     }
 
     private fun _isKeyframe(data: ByteArray, isH265: Boolean): Boolean {
@@ -697,6 +743,7 @@ class VideoRenderer(ctx: Context) {
             if (!firstOutputEmitted) {
                 firstOutputEmitted = true
                 consecutiveHwPreFrameErrors = 0
+                recovery.onFirstFrameEmitted()
                 stageCallback?.invoke("video.first-frame")
                 diagnosticCallback?.invoke(
                     "video.first-frame codec=$codecName size=${videoWidth}x${videoHeight} sw=$currentCodecIsSw sid=$activeSessionId"
@@ -751,6 +798,8 @@ class VideoRenderer(ctx: Context) {
         private const val FEED_RETRIES = 10
         private const val FIRST_FEED_RETRIES = 50
         private const val FIRST_OUTPUT_POLLS = 50
+        private const val HW_REPLAY_DELAY_MS = 50L
+        private const val SW_REPLAY_DELAY_MS = 20L
         internal const val HW_PRE_FRAME_ERROR_THRESHOLD = 2
 
         internal fun errorSummary(error: Throwable): String {
