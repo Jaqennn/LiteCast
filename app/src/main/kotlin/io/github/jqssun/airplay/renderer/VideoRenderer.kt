@@ -144,6 +144,8 @@ class VideoRenderer(ctx: Context) {
     private var videoHeight = 0
     private var firstFrameQueued = false
     private var firstOutputEmitted = false
+    private val preFirstFrameFrames = ArrayDeque<PendingFrame>()
+    private var preFirstFrameBytes = 0
 
     // stats
     @Volatile var fps = 0; private set
@@ -176,6 +178,7 @@ class VideoRenderer(ctx: Context) {
         if (w == videoWidth && h == videoHeight) return@synchronized
         recovery.cancel()
         stopCodec()
+        _clearPreFirstFrameBuffer()
         videoWidth = w
         videoHeight = h
         if (testSurfaceProvider == null) {
@@ -224,6 +227,7 @@ class VideoRenderer(ctx: Context) {
         synchronized(lock) {
             recovery.cancel()
             stopCodec()
+            _clearPreFirstFrameBuffer()
             _resetStats()
             forceSoftwareForSession = false
             consecutiveHwPreFrameErrors = 0
@@ -240,6 +244,7 @@ class VideoRenderer(ctx: Context) {
         synchronized(lock) {
             recovery.cancel()
             stopCodec()
+            _clearPreFirstFrameBuffer()
             _resetStats()
             forceSoftwareForSession = false
             consecutiveHwPreFrameErrors = 0
@@ -287,6 +292,7 @@ class VideoRenderer(ctx: Context) {
             }
             recovery.cancel()
             stopCodec()
+            _clearPreFirstFrameBuffer()
         }
     }
 
@@ -301,6 +307,7 @@ class VideoRenderer(ctx: Context) {
             }
             recovery.cancel()
             stopCodec()
+            _clearPreFirstFrameBuffer()
             if (testSurfaceProvider == null) {
                 pipeline.release()
             }
@@ -370,6 +377,9 @@ class VideoRenderer(ctx: Context) {
             // a stale reference frame decodes to corruption, so wait for a keyframe to (re)start
             if (!_isKeyframe(data, isH265)) {
                 if (codec != null) stopCodec()
+                if (!firstOutputEmitted && preFirstFrameFrames.isNotEmpty() && isH265 == preFirstFrameFrames.first().h265) {
+                    _recordPreFirstFrame(data, ntpTimeNs, isH265)
+                }
                 return
             }
             stopCodec()
@@ -389,11 +399,60 @@ class VideoRenderer(ctx: Context) {
                     return
                 }
             }
+            _recordPreFirstFrame(data, ntpTimeNs, isH265)
             _feedToCodec(data, ntpTimeNs)
             drainOutput()
         } catch (e: Exception) {
             _resetAfterDecodeError(e)
         }
+    }
+
+    private fun _clearPreFirstFrameBuffer() {
+        preFirstFrameFrames.clear()
+        preFirstFrameBytes = 0
+    }
+
+    private fun _recordPreFirstFrame(data: ByteArray, ntpTimeNs: Long, isH265: Boolean) {
+        if (firstOutputEmitted) return
+        if (_isKeyframe(data, isH265)) {
+            _clearPreFirstFrameBuffer()
+        } else if (preFirstFrameFrames.isEmpty()) {
+            return
+        }
+        if (preFirstFrameFrames.size >= MAX_PRE_FIRST_FRAME_COUNT ||
+            preFirstFrameBytes + data.size > MAX_PRE_FIRST_FRAME_BYTES
+        ) {
+            return
+        }
+        preFirstFrameFrames.addLast(PendingFrame(data.copyOf(), ntpTimeNs, isH265))
+        preFirstFrameBytes += data.size
+    }
+
+    private fun _schedulePreFirstFrameReplay(delayMs: Long) {
+        if (preFirstFrameFrames.isEmpty() || teardownRequested) return
+        val scheduledSid = activeSessionId
+        retryExecutor.schedule({
+            synchronized(lock) {
+                if (teardownRequested || activeSessionId != scheduledSid || firstOutputEmitted || codec != null) {
+                    return@synchronized
+                }
+                if (preFirstFrameFrames.isEmpty()) return@synchronized
+                val replay = preFirstFrameFrames.toList()
+                val willBeSw = forceSoftwareForSession
+                if (willBeSw) _clearPreFirstFrameBuffer()
+                try {
+                    startCodec(replay.first().h265)
+                    if (codec == null) return@synchronized
+                    for (frame in replay) {
+                        if (teardownRequested || activeSessionId != scheduledSid) return@synchronized
+                        _feedToCodec(frame.data, frame.ptsNs)
+                        drainOutput()
+                    }
+                } catch (e: Exception) {
+                    _resetAfterDecodeError(e)
+                }
+            }
+        }, delayMs, java.util.concurrent.TimeUnit.MILLISECONDS)
     }
 
     private fun _resetAfterDecodeError(e: Exception) {
@@ -412,6 +471,9 @@ class VideoRenderer(ctx: Context) {
                     "video.codec.fallback reason=hw_runtime_errors count=$consecutiveHwPreFrameErrors " +
                         "size=${videoWidth}x${videoHeight} sid=$activeSessionId"
                 )
+            }
+            if (preFirstFrameFrames.isNotEmpty()) {
+                _schedulePreFirstFrameReplay(if (forceSoftwareForSession) 20L else 50L)
             }
         }
     }
@@ -631,6 +693,7 @@ class VideoRenderer(ctx: Context) {
             if (!firstOutputEmitted) {
                 firstOutputEmitted = true
                 consecutiveHwPreFrameErrors = 0
+                _clearPreFirstFrameBuffer()
                 stageCallback?.invoke("video.first-frame")
                 diagnosticCallback?.invoke(
                     "video.first-frame codec=$codecName size=${videoWidth}x${videoHeight} sw=$currentCodecIsSw sid=$activeSessionId"
@@ -685,6 +748,8 @@ class VideoRenderer(ctx: Context) {
         private const val FEED_RETRIES = 10
         private const val FIRST_FEED_RETRIES = 50
         private const val FIRST_OUTPUT_POLLS = 50
+        private const val MAX_PRE_FIRST_FRAME_COUNT = 60
+        private const val MAX_PRE_FIRST_FRAME_BYTES = 4 * 1024 * 1024
         internal const val HW_PRE_FRAME_ERROR_THRESHOLD = 2
 
         internal fun errorSummary(error: Throwable): String {
