@@ -463,6 +463,52 @@ class VideoRendererLifecycleTest {
     }
 
     @Test
+    fun singleIdrHwRuntimeFailureReplaysBufferedKeyframeIntoSoftware() {
+        val (renderer, surface) = newRenderer()
+        val events = CopyOnWriteArrayList<String>()
+        val live = AtomicInteger()
+        val maxLive = AtomicInteger()
+        val diagnostics = CopyOnWriteArrayList<String>()
+        val firstFrameLatch = java.util.concurrent.CountDownLatch(1)
+        renderer.diagnosticCallback = { msg ->
+            diagnostics.add(msg)
+            if (msg.startsWith("video.first-frame ")) firstFrameLatch.countDown()
+        }
+        renderer.testCandidateProvider = { _, _, swOnly ->
+            if (swOnly) VideoCodecCandidate("OMX.google.h264.decoder", isSoftware = true)
+            else VideoCodecCandidate("OMX.MTK.VIDEO.DECODER.AVC", isSoftware = false)
+        }
+        renderer.codecFactory = { name ->
+            FakeCodec(
+                name = name,
+                events = events,
+                liveInstances = live,
+                maxConcurrentInstances = maxLive,
+                failDequeueInput = name.contains("MTK"),
+                emitOutputOnce = true,
+            )
+        }
+        try {
+            renderer.setResolution(498, 1080)
+            renderer.startSession(7L)
+            // AirPlay mirroring only sends one initial IDR followed by P-frames.
+            renderer.feedFrame(h264Idr(), 1_000_000L, isH265 = false)
+            renderer.feedFrame(h264PFrame(), 2_000_000L, isH265 = false)
+
+            assertTrue(
+                "Expected software fallback to replay buffered IDR and emit first frame",
+                firstFrameLatch.await(2, java.util.concurrent.TimeUnit.SECONDS),
+            )
+            assertEquals("Must never overlap codec instances during replay fallback", 1, maxLive.get())
+            assertTrue(diagnostics.any { it.startsWith("video.codec.fallback ") })
+            assertTrue(diagnostics.any { it.startsWith("video.first-frame ") && it.contains("OMX.google.h264.decoder") })
+        } finally {
+            renderer.stopSession(7L)
+            surface.release()
+        }
+    }
+
+    @Test
     fun hwConfigureFailureLogsAndImmediatelyFallsBackToSoftwareWithoutLeakingInstance() {
         val (renderer, surface) = newRenderer()
         val events = CopyOnWriteArrayList<String>()
