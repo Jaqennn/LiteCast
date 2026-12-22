@@ -10,6 +10,8 @@ import android.media.MediaFormat
 import android.opengl.GLES20
 import android.os.Build
 import android.util.Log
+import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 
 // moonlight-android MediaCodecHelper
 class DecoderSelector(private val ctx: Context) {
@@ -84,9 +86,12 @@ class DecoderSelector(private val ctx: Context) {
                 runCatching { _portraitSafe(w, h, info.videoCaps(mime)::isSizeSupported) }.getOrDefault(false)
         }
 
-    fun adaptive(info: MediaCodecInfo, mime: String) = !_inList(noAdaptive, info.name) &&
-        runCatching { info.getCapabilitiesForType(mime).isFeatureSupported(CodecCapabilities.FEATURE_AdaptivePlayback) }
-            .getOrDefault(false)
+    fun adaptive(info: MediaCodecInfo, mime: String): Boolean =
+        adaptiveCache.getOrPut(cacheKey(info.name, mime)) {
+            !_inList(noAdaptive, info.name) &&
+                runCatching { info.getCapabilitiesForType(mime).isFeatureSupported(CodecCapabilities.FEATURE_AdaptivePlayback) }
+                    .getOrDefault(false)
+        }
 
     // most to least risky
     fun lowLatencyOptions(format: MediaFormat, info: MediaCodecInfo, mime: String, tryNum: Int): Boolean {
@@ -200,6 +205,26 @@ class DecoderSelector(private val ctx: Context) {
             listOf("omx.exynos", "c2.exynos") to mapOf("vendor.rtc-ext-dec-low-latency.enable" to 1),
             listOf("omx.amlogic", "c2.amlogic") to mapOf("vendor.low-latency.enable" to 1),
         )
+
+        private val ladderTryCache = ConcurrentHashMap<Pair<String, String>, Int>()
+        private val adaptiveCache = ConcurrentHashMap<Pair<String, String>, Boolean>()
+
+        private fun cacheKey(codecName: String, mime: String): Pair<String, String> =
+            codecName.lowercase(Locale.ROOT) to mime
+
+        internal fun cachedLadderTry(codecName: String, mime: String): Int =
+            ladderTryCache[cacheKey(codecName, mime)] ?: 0
+
+        internal fun recordLadderSuccess(codecName: String, mime: String, tryNum: Int) {
+            if (tryNum >= 0) {
+                ladderTryCache[cacheKey(codecName, mime)] = tryNum
+            }
+        }
+
+        internal fun clearCachesForTest() {
+            ladderTryCache.clear()
+            adaptiveCache.clear()
+        }
 
         fun MediaCodecInfo.videoCaps(mime: String): VideoCapabilities = getCapabilitiesForType(mime).videoCapabilities!!
     }

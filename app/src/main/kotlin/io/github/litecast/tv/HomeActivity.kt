@@ -107,6 +107,7 @@ import kotlinx.coroutines.launch
 /** Launcher entry: one calm screen that says what to do on the phone, plus a short settings list. */
 class HomeActivity : ComponentActivity() {
     private val binding = ServiceBinding(this)
+    private val homeOwner = Any()
     private val screen = mutableStateOf(Screen.HOME)
     private var feedbackFrom = Screen.HOME
     private var pendingPermissionRetry = false
@@ -133,6 +134,9 @@ class HomeActivity : ComponentActivity() {
             return
         }
         binding.onConnected = { svc ->
+            if (lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+                svc.onHomeResumed(homeOwner)
+            }
             val retry = pendingPermissionRetry
             pendingPermissionRetry = false
             ensureRunning(svc, retryAfterPermission = retry)
@@ -174,7 +178,18 @@ class HomeActivity : ComponentActivity() {
         binding.service.value?.let { ensureRunning(it) }
     }
 
+    override fun onResume() {
+        super.onResume()
+        binding.service.value?.onHomeResumed(homeOwner)
+    }
+
+    override fun onPause() {
+        binding.service.value?.onHomePaused(homeOwner)
+        super.onPause()
+    }
+
     override fun onStop() {
+        binding.service.value?.onHomePaused(homeOwner)
         binding.unbind()
         super.onStop()
     }

@@ -88,6 +88,7 @@ class AirPlayLifecycleTest {
         override fun onMirrorRunning(running: Boolean, runId: Long) {}
         override fun onMirrorError(runId: Long, reason: Int) {}
         override fun onVideoPreparing(playId: Long) {}
+        override fun onVideoPlaylistRemove(playId: Long) {}
         @Volatile var play: ((Long) -> Unit)? = null
         override fun onVideoPlay(location: String, startPositionSeconds: Float, playId: Long) {
             play?.invoke(playId)

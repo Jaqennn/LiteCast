@@ -152,16 +152,14 @@ class PlayerSessionLifecycleTest {
 
     private val player = Any()
 
-    private fun AirPlayService.bindDisplay(): Surface {
+    private fun AirPlayService.bindDisplay(owner: Any = player): Surface {
         val surface = Surface(SurfaceTexture(1))
-        setVideoSurface(surface)
-        onPlayerSurfaceReady()
+        onPlayerSurfaceAvailable(owner, surface)
         return surface
     }
 
-    private fun AirPlayService.unbindDisplay(surface: Surface) {
-        clearVideoSurface(surface)
-        onPlayerSurfaceDestroyed()
+    private fun AirPlayService.unbindDisplay(surface: Surface, owner: Any = player) {
+        onPlayerSurfaceDestroyed(owner, surface)
         surface.release()
     }
 
@@ -410,9 +408,9 @@ class PlayerSessionLifecycleTest {
         onPlayerWindowFocusChanged(player, true)
         val old = bindDisplay()
         onMirrorRunning(true, 61)
-        main.idleFor(400, TimeUnit.MILLISECONDS)
+        main.idleFor(30, TimeUnit.MILLISECONDS)
         onMirrorRunning(true, 62)
-        main.idleFor(200, TimeUnit.MILLISECONDS)
+        main.idleFor(30, TimeUnit.MILLISECONDS)
         assertFalse(ReflectionHelpers.getField<Boolean>(this, "_mirrorGateOpened"))
         videoRenderer.recoveryFailedCallback!!.invoke(62)
         main.idle()
@@ -421,7 +419,9 @@ class PlayerSessionLifecycleTest {
         onMirrorRunning(true, 63)
         main.idle()
         val replacement = bindDisplay()
-        main.idleFor(550, TimeUnit.MILLISECONDS)
+        main.idleFor(35, TimeUnit.MILLISECONDS)
+        assertFalse(ReflectionHelpers.getField<Boolean>(this, "_mirrorGateOpened"))
+        main.idleFor(25, TimeUnit.MILLISECONDS)
         unbindDisplay(replacement)
         assertTrue(ReflectionHelpers.getField<Boolean>(this, "_mirrorGateOpened"))
         assertEquals(63L, mirrorSessionId.value)
@@ -488,7 +488,7 @@ class PlayerSessionLifecycleTest {
 
             onPlayerResumed(player)
             val surface = Surface(SurfaceTexture(2))
-            setVideoPlaybackSurface(surface)
+            onPlayerPlaybackSurfaceAvailable(player, surface)
             val buffering = PlaybackSnapshot(0f, 0f, 0f, false, true, buffering = true)
             airPlayVideoPlayer.onPlaybackInfo!!.invoke(buffering)
             main.idleFor(35, TimeUnit.SECONDS)
@@ -502,13 +502,122 @@ class PlayerSessionLifecycleTest {
             assertNull(videoError.value)
             assertEquals(1000L, videoPlaybackInfo.value.positionMs)
             assertTrue(videoPlaybackActive.value)
-            clearVideoPlaybackSurface(surface)
+            onPlayerPlaybackSurfaceDestroyed(player, surface)
             surface.release()
             onVideoStop(81)
             main.idle()
             assertTrue(canFinishIdle())
         }
         assertTrue(Diagnostics.airPlayEvents.value.none { "exo.init" in it })
+    }
+
+    @Test
+    fun staleActivityAndLegacyMainCannotStealMirrorSurfaceOrFreezeGate() = withSender {
+        val oldOwner = Any()
+        val legacyOwner = Any()
+        val oldSurface = Surface(SurfaceTexture(10))
+        val legacySurface = Surface(SurfaceTexture(11))
+        val newSurface = Surface(SurfaceTexture(12))
+        try {
+            onPlayerResumed(oldOwner)
+            onPlayerSurfaceAvailable(oldOwner, oldSurface)
+            onPlayerResumed(player)
+            onPlayerWindowFocusChanged(player, true)
+            onPlayerSurfaceAvailable(player, newSurface)
+            onMirrorRunning(true, 130)
+            main.idle()
+
+            // Stale Activity and legacy MainActivity callbacks must be ignored once current player owns the session.
+            onPlayerSurfaceAvailable(oldOwner, oldSurface)
+            onPlayerSurfaceDestroyed(oldOwner, oldSurface)
+            onPlayerSurfaceAvailable(legacyOwner, legacySurface, legacyFallback = true)
+            onPlayerSurfaceDestroyed(legacyOwner, legacySurface, legacyFallback = true)
+            onPlayerStopped(oldOwner)
+
+            assertTrue(videoRenderer.hasDisplaySurface())
+            main.idleFor(60, TimeUnit.MILLISECONDS)
+            assertTrue(ReflectionHelpers.getField<Boolean>(this, "_mirrorGateOpened"))
+        } finally {
+            onPlayerStopped(player)
+            oldSurface.release()
+            legacySurface.release()
+            newSurface.release()
+        }
+    }
+
+    @Test
+    fun mirrorGateUses50msFromHomeOrPlayerForegroundAnd500msFromBackgroundHdmi() = withSender {
+        val homeOwner = Any()
+        val surface = Surface(SurfaceTexture(20))
+        try {
+            // Case 1: HomeActivity in foreground -> 50ms gate.
+            onHomeResumed(homeOwner)
+            onAudioFormat(8, 480, usingScreen = true, audioId = 140)
+            main.idle()
+            onMirrorRunning(true, 141)
+            onPlayerResumed(player)
+            onPlayerWindowFocusChanged(player, true)
+            onPlayerSurfaceAvailable(player, surface)
+            main.idleFor(35, TimeUnit.MILLISECONDS)
+            assertFalse(ReflectionHelpers.getField<Boolean>(this, "_mirrorGateOpened"))
+            main.idleFor(25, TimeUnit.MILLISECONDS)
+            assertTrue(ReflectionHelpers.getField<Boolean>(this, "_mirrorGateOpened"))
+
+            // Case 2: Launched from background / external HDMI -> stays 500ms even after PlayerActivity resumes.
+            onMirrorRunning(false, 141)
+            onHomePaused(homeOwner)
+            onPlayerPaused(player)
+            main.idle()
+            onAudioFormat(8, 480, usingScreen = true, audioId = 142)
+            main.idle()
+            onMirrorRunning(true, 143)
+            onPlayerResumed(player)
+            onPlayerWindowFocusChanged(player, true)
+            onPlayerSurfaceAvailable(player, surface)
+            main.idleFor(400, TimeUnit.MILLISECONDS)
+            assertFalse(ReflectionHelpers.getField<Boolean>(this, "_mirrorGateOpened"))
+            main.idleFor(150, TimeUnit.MILLISECONDS)
+            assertTrue(ReflectionHelpers.getField<Boolean>(this, "_mirrorGateOpened"))
+        } finally {
+            onPlayerStopped(player)
+            surface.release()
+        }
+    }
+
+    @Test
+    fun playlistRemoveTransitionsWithoutStoppingAndTimesOutCleanlyIfAbandoned() = withSender {
+        withQueuedVideo {
+            onVideoPlay("http://localhost/q1.m3u8", 0f, 150)
+            main.idle()
+            assertEquals(CastMode.VIDEO, currentCastMode())
+
+            // Quality switch: playlistRemove -> QUEUE -> playlistInsert (new HLS) -> play.
+            onVideoPlaylistRemove(151)
+            main.idle()
+            assertFalse(videoPlaybackActive.value)
+            assertEquals(Preparation.QUEUE, preparation.value)
+            assertEquals(CastMode.PREPARING, currentCastMode())
+            assertTrue(videoSessionPending())
+            assertFalse(canFinishIdle())
+
+            onVideoPreparing(152)
+            main.idle()
+            assertEquals(Preparation.HLS, preparation.value)
+            onVideoPlay("http://localhost/q2.m3u8", 12f, 152)
+            main.idle()
+            assertEquals(CastMode.VIDEO, currentCastMode())
+            assertEquals(Preparation.NONE, preparation.value)
+
+            // Abandoned transition without /stop must time out cleanly after 8s.
+            onVideoPlaylistRemove(153)
+            main.idle()
+            assertEquals(Preparation.QUEUE, preparation.value)
+            main.idleFor(Preparation.QUEUE.timeoutMs - 100, TimeUnit.MILLISECONDS)
+            assertEquals(Preparation.QUEUE, preparation.value)
+            main.idleFor(200, TimeUnit.MILLISECONDS)
+            assertEquals(Preparation.NONE, preparation.value)
+            assertEquals(CastMode.ERROR, currentCastMode())
+        }
     }
 
     @Test

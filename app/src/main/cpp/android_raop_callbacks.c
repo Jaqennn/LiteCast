@@ -120,6 +120,7 @@ void android_callbacks_init(android_callback_ctx_t *ctx, JNIEnv *env, jobject ca
     ctx->on_video_scrub = (*env)->GetMethodID(env, cls, "onVideoScrub", "(F)V");
     ctx->on_video_rate = (*env)->GetMethodID(env, cls, "onVideoRate", "(F)V");
     ctx->on_video_stop = (*env)->GetMethodID(env, cls, "onVideoStop", "(J)V");
+    ctx->on_video_playlist_remove = (*env)->GetMethodID(env, cls, "onVideoPlaylistRemove", "(J)V");
     ctx->on_video_session_poll = (*env)->GetMethodID(env, cls, "onVideoSessionPoll", "()V");
     (*env)->DeleteLocalRef(env, cls);
 }
@@ -546,9 +547,21 @@ static void _video_acquire_playback_info(void *cls, playback_info_t *info) {
 
 static float _video_playlist_remove(void *cls) {
     android_callback_ctx_t *ctx = (android_callback_ctx_t *)cls;
+    uint64_t id = _next_stream_id();
     pthread_mutex_lock(&ctx->playback_info_lock);
     double position = ctx->playback_position;
+    playback_begin(&ctx->wait, id);
+    ctx->playback_position = 0.0;
+    ctx->playback_duration = 0.0;
+    ctx->playback_rate = 0.0f;
+    ctx->playback_ready = 0;
     pthread_mutex_unlock(&ctx->playback_info_lock);
+    litecast_trace("callback.video-playlist-remove");
+    JNIEnv *env = _get_env(ctx);
+    if (env) {
+        (*env)->CallVoidMethod(env, ctx->callback_obj, ctx->on_video_playlist_remove, (jlong)id);
+        _clear_exception(env);
+    }
     return (float) position;
 }
 

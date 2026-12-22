@@ -23,6 +23,7 @@ interface RaopCallbackHandler {
     fun onMirrorError(runId: Long, reason: Int)
     // video (hls), distinct from mirroring and raop audio
     fun onVideoPreparing(playId: Long)
+    fun onVideoPlaylistRemove(playId: Long) {}
     fun onVideoPlay(location: String, startPositionSeconds: Float, playId: Long)
     fun onVideoScrub(positionSeconds: Float)
     fun onVideoRate(rate: Float)

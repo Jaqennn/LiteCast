@@ -100,7 +100,7 @@ object Prefs {
     // on: sender volume drives receiver volume; off: volume = receiver volume x sender volume
     val SYNC_CLIENT_VOLUME = bool("sync_client_volume", true)
     val RESOLUTION = str("resolution", AUTO, restart = true) { it in setOf(AUTO, PORTRAIT, LANDSCAPE) || SIZE.matches(it) }
-    val MAX_FPS = int("max_fps", 60, 1..Int.MAX_VALUE, restart = true)
+    val MAX_FPS = int("max_fps", 60, 1..255, restart = true)
     val OVERSCANNED = bool("overscanned", false, restart = true)
     val REQUIRE_PIN = bool("require_pin", false, restart = true)
     val ALLOW_NEW_CONN = bool("allow_new_conn", true, restart = true)

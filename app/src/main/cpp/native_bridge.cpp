@@ -263,6 +263,18 @@ Java_io_github_jqssun_airplay_bridge_NativeBridge_nativeDestroy(
     litecast_trace("server.destroy.done");
 }
 
+static int _clamp_fps(int value) {
+    if (value < 1) return 1;
+    if (value > 255) return 255;
+    return value;
+}
+
+static int _clamp_dim(int value) {
+    if (value < 1) return 1;
+    if (value > 65535) return 65535;
+    return value;
+}
+
 extern "C"
 JNIEXPORT void JNICALL
 Java_io_github_jqssun_airplay_bridge_NativeBridge_nativeSetDisplaySize(
@@ -271,9 +283,9 @@ Java_io_github_jqssun_airplay_bridge_NativeBridge_nativeSetDisplaySize(
     server_ctx_t *ctx = (server_ctx_t *)(intptr_t)handle;
     if (!ctx || !ctx->raop) return;
 
-    raop_set_plist(ctx->raop, "width", w);
-    raop_set_plist(ctx->raop, "height", h);
-    raop_set_plist(ctx->raop, "refreshRate", fps);
+    raop_set_plist(ctx->raop, "width", _clamp_dim(w));
+    raop_set_plist(ctx->raop, "height", _clamp_dim(h));
+    raop_set_plist(ctx->raop, "refreshRate", _clamp_fps(fps));
 }
 
 /* Returns a HashMap<String, String> of TXT records */
@@ -369,7 +381,13 @@ Java_io_github_jqssun_airplay_bridge_NativeBridge_nativeSetPlist(
     if (!ctx || !ctx->raop || !key) return;
     const char *key_c = env->GetStringUTFChars(key, NULL);
     if (!key_c) return;
-    raop_set_plist(ctx->raop, key_c, value);
+    int clamped = value;
+    if (!strcmp(key_c, "maxFPS") || !strcmp(key_c, "refreshRate")) {
+        clamped = _clamp_fps(value);
+    } else if (!strcmp(key_c, "width") || !strcmp(key_c, "height")) {
+        clamped = _clamp_dim(value);
+    }
+    raop_set_plist(ctx->raop, key_c, clamped);
     env->ReleaseStringUTFChars(key, key_c);
 }
 

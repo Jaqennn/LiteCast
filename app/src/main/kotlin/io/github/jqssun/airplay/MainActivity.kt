@@ -76,7 +76,7 @@ class MainActivity : ComponentActivity() {
         bindService(Intent(this, AirPlayService::class.java), connection, BIND_AUTO_CREATE)
 
         lifecycleScope.launch {
-            repeatOnLifecycle(Lifecycle.State.STARTED) {
+            repeatOnLifecycle(Lifecycle.State.RESUMED) {
                 while (true) {
                     viewModel.updateFromService()
                     delay(200)

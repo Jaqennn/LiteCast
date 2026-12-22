@@ -11,6 +11,7 @@ import android.os.Bundle
 import android.os.PowerManager
 import android.os.SystemClock
 import android.view.KeyEvent
+import android.view.Surface
 import android.view.SurfaceView
 import android.view.View
 import android.view.WindowManager
@@ -136,8 +137,10 @@ class PlayerActivity : ComponentActivity() {
                     svc = binding.service.value,
                     pin = pin.value,
                     surfaceVisible = surfaceVisible.value,
-                    onSurfaceReady = { binding.service.value?.onPlayerSurfaceReady() },
-                    onSurfaceGone = { binding.service.value?.onPlayerSurfaceDestroyed() },
+                    onSurfaceReady = { surface -> binding.service.value?.onPlayerSurfaceAvailable(playerOwner, surface) },
+                    onSurfaceGone = { surface -> binding.service.value?.onPlayerSurfaceDestroyed(playerOwner, surface) },
+                    onPlaybackSurfaceReady = { surface -> binding.service.value?.onPlayerPlaybackSurfaceAvailable(playerOwner, surface) },
+                    onPlaybackSurfaceGone = { surface -> binding.service.value?.onPlayerPlaybackSurfaceDestroyed(playerOwner, surface) },
                     onSurfaceView = { activeSurfaceView = it },
                     onSessionBound = { sid, seq ->
                         if (!isFinishing) {
@@ -237,10 +240,13 @@ class PlayerActivity : ComponentActivity() {
             // onPause of this idle Activity must not release a new cast started after finish().
             visualReleased = true
         }
+        activeSurfaceView?.visibility = View.GONE
+        activeSurfaceView = null
+        surfaceVisible.value = false
         Diagnostics.appendAirPlay("player.finish isFinishing=$isFinishing reason=$reason sid=$boundMirrorSessionId")
         binding.service.value?.let {
             // A new cast can arrive before Android delivers the final onPause.
-            it.onPlayerPaused(playerOwner)
+            if (visualReleased) it.onPlayerStopped(playerOwner) else it.onPlayerPaused(playerOwner)
             it.traceStage("player.finish")
         }
         if (!isFinishing) finish()
@@ -287,8 +293,10 @@ internal fun PlayerScreen(
     svc: AirPlayService?,
     pin: String?,
     surfaceVisible: Boolean = true,
-    onSurfaceReady: () -> Unit = {},
-    onSurfaceGone: () -> Unit = {},
+    onSurfaceReady: (Surface) -> Unit = {},
+    onSurfaceGone: (Surface) -> Unit = {},
+    onPlaybackSurfaceReady: (Surface) -> Unit = {},
+    onPlaybackSurfaceGone: (Surface) -> Unit = {},
     onSurfaceView: (SurfaceView?) -> Unit = {},
     onSessionBound: (Long, Long) -> Unit = { _, _ -> },
     onFinishReason: ((String) -> Unit)? = null,
@@ -304,6 +312,8 @@ internal fun PlayerScreen(
             surfaceVisible = surfaceVisible,
             onSurfaceReady = onSurfaceReady,
             onSurfaceGone = onSurfaceGone,
+            onPlaybackSurfaceReady = onPlaybackSurfaceReady,
+            onPlaybackSurfaceGone = onPlaybackSurfaceGone,
             onSurfaceView = onSurfaceView,
             onSessionBound = onSessionBound,
         )
@@ -316,8 +326,10 @@ private fun PlayerSession(
     pin: String?,
     onFinish: (String) -> Unit,
     surfaceVisible: Boolean,
-    onSurfaceReady: () -> Unit,
-    onSurfaceGone: () -> Unit,
+    onSurfaceReady: (Surface) -> Unit,
+    onSurfaceGone: (Surface) -> Unit,
+    onPlaybackSurfaceReady: (Surface) -> Unit,
+    onPlaybackSurfaceGone: (Surface) -> Unit,
     onSurfaceView: (SurfaceView?) -> Unit,
     onSessionBound: (Long, Long) -> Unit,
 ) {
@@ -348,7 +360,7 @@ private fun PlayerSession(
         val receiver = svc ?: return@Box
         when (mode) {
             Mode.PIN -> PinView(pin.orEmpty())
-            Mode.VIDEO -> VideoView(receiver, { onFinish("video_exit") }, surfaceVisible, onSurfaceView)
+            Mode.VIDEO -> VideoView(receiver, { onFinish("video_exit") }, surfaceVisible, onPlaybackSurfaceReady, onPlaybackSurfaceGone, onSurfaceView)
             Mode.MIRROR -> MirrorView(receiver, { onFinish("back_mirror") }, surfaceVisible, onSurfaceReady, onSurfaceGone, onSurfaceView)
             Mode.MUSIC -> AirPlayMusic(receiver) { onFinish("back_music") }
             Mode.POLL, Mode.PREPARING -> Waiting(stringResource(R.string.lc_player_preparing))
@@ -365,6 +377,8 @@ private fun VideoView(
     svc: AirPlayService,
     onFinish: () -> Unit,
     surfaceVisible: Boolean,
+    onPlaybackSurfaceReady: (Surface) -> Unit,
+    onPlaybackSurfaceGone: (Surface) -> Unit,
     onSurfaceView: (SurfaceView?) -> Unit,
 ) {
     val aspect = svc.videoPlaybackAspect.collectOr(16f / 9f)
@@ -504,8 +518,8 @@ private fun VideoView(
     ) {
         if (surfaceVisible) {
             VideoSurfaceView(
-                onSurfaceAvailable = { svc.setVideoPlaybackSurface(it) },
-                onSurfaceDestroyed = { svc.clearVideoPlaybackSurface(it) },
+                onSurfaceAvailable = onPlaybackSurfaceReady,
+                onSurfaceDestroyed = onPlaybackSurfaceGone,
                 aspectRatio = aspect,
                 onSurfaceView = onSurfaceView,
             )
@@ -917,8 +931,8 @@ private fun MirrorView(
     svc: AirPlayService,
     onFinish: () -> Unit,
     surfaceVisible: Boolean,
-    onSurfaceReady: () -> Unit,
-    onSurfaceGone: () -> Unit,
+    onSurfaceReady: (Surface) -> Unit,
+    onSurfaceGone: (Surface) -> Unit,
     onSurfaceView: (SurfaceView?) -> Unit,
 ) {
     val aspect = svc.videoAspect.collectOr(16f / 9f)
@@ -943,14 +957,8 @@ private fun MirrorView(
     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
         if (surfaceVisible) {
             VideoSurfaceView(
-                onSurfaceAvailable = {
-                    svc.setVideoSurface(it)
-                    onSurfaceReady()
-                },
-                onSurfaceDestroyed = {
-                    svc.clearVideoSurface(it)
-                    onSurfaceGone()
-                },
+                onSurfaceAvailable = onSurfaceReady,
+                onSurfaceDestroyed = onSurfaceGone,
                 aspectRatio = aspect,
                 onSurfaceView = onSurfaceView,
             )

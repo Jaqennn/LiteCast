@@ -40,6 +40,7 @@ class VideoRendererLifecycleTest {
 
     @Before
     fun provideEglSentinel() {
+        DecoderSelector.clearCachesForTest()
         ReflectionHelpers.setStaticField(
             EGL14::class.java,
             "EGL_NO_SURFACE",
@@ -546,6 +547,124 @@ class VideoRendererLifecycleTest {
             assertEquals(0, live.get())
         } finally {
             pool.shutdownNow()
+            surface.release()
+        }
+    }
+
+    @Test
+    fun openGateAndFlushStartsCodecWhileGatedWithoutBlockingConcurrentFeedFrameAndReleasesOnTeardown() {
+        val (renderer, surface) = newRenderer()
+        val events = CopyOnWriteArrayList<String>()
+        val live = AtomicInteger(0)
+        val maxLive = AtomicInteger(0)
+        val startEntered = CountDownLatch(1)
+        val allowStartFinish = CountDownLatch(1)
+        val feedFinished = CountDownLatch(1)
+        val gateStatesDuringStart = CopyOnWriteArrayList<MirrorFrameGate.State>()
+        val gate = ReflectionHelpers.getField<MirrorFrameGate>(renderer, "gate")
+
+        renderer.testCandidateProvider = { _, _, _ -> VideoCodecCandidate("slow-hw", false) }
+        renderer.codecFactory = { name ->
+            object : VideoCodecHandle {
+                override val name = name
+                init {
+                    live.incrementAndGet()
+                    events.add("create:$name")
+                }
+                override fun configure(format: MediaFormat, surface: Surface) { events.add("configure:$name") }
+                override fun start() {
+                    gateStatesDuringStart.add(gate.currentState())
+                    startEntered.countDown()
+                    allowStartFinish.await(5, TimeUnit.SECONDS)
+                    events.add("start:$name")
+                }
+                override fun dequeueInputBuffer(timeoutUs: Long) = 0
+                override fun getInputBuffer(index: Int): ByteBuffer = ByteBuffer.allocate(4096)
+                override fun queueInputBuffer(index: Int, offset: Int, size: Int, presentationTimeUs: Long, flags: Int) {}
+                override fun dequeueOutputBuffer(info: MediaCodec.BufferInfo, timeoutUs: Long) = MediaCodec.INFO_TRY_AGAIN_LATER
+                override fun releaseOutputBuffer(index: Int, render: Boolean) {}
+                override fun releaseOutputBuffer(index: Int, renderTimestampNs: Long) {}
+                override fun stop() { events.add("stop:$name") }
+                override fun release() {
+                    live.decrementAndGet()
+                    events.add("release:$name")
+                }
+            }
+        }
+
+        val pool = Executors.newFixedThreadPool(2)
+        try {
+            renderer.setResolution(1280, 720)
+            renderer.armSessionGate(sessionId = 42L)
+            renderer.feedFrame(h264Idr(), 1_000_000L, isH265 = false, sessionId = 42L)
+
+            val opener = pool.submit { renderer.openGateAndFlush(sessionId = 42L) }
+            assertTrue(startEntered.await(2, TimeUnit.SECONDS))
+            assertEquals(listOf(MirrorFrameGate.State.GATED), gateStatesDuringStart.toList())
+
+            // Concurrent feedFrame must buffer under gateLock and finish without blocking on start().
+            val feeder = pool.submit {
+                renderer.feedFrame(h264PFrame(), 2_000_000L, isH265 = false, sessionId = 42L)
+                feedFinished.countDown()
+            }
+            assertTrue("feedFrame must not block during codec start", feedFinished.await(1, TimeUnit.SECONDS))
+            feeder.get(1, TimeUnit.SECONDS)
+
+            // Disconnect during codec.start(); codec must be released cleanly once start() returns.
+            renderer.beginTeardown(sessionId = 42L)
+            allowStartFinish.countDown()
+            opener.get(2, TimeUnit.SECONDS)
+            assertEquals("Codec created before teardown must be released", 0, live.get())
+            assertTrue(events.contains("release:slow-hw"))
+        } finally {
+            allowStartFinish.countDown()
+            pool.shutdownNow()
+            surface.release()
+        }
+    }
+
+    @Test
+    fun ladderCachesWinningTryAndEmitsStartupPhaseTimings() {
+        val (renderer, surface) = newRenderer()
+        val diagnostics = CopyOnWriteArrayList<String>()
+        val seenLowLatency = AtomicInteger(0)
+        val live = AtomicInteger(0)
+        val maxLive = AtomicInteger(0)
+        val events = CopyOnWriteArrayList<String>()
+        val fakeInfo = ReflectionHelpers.callConstructor(
+            android.media.MediaCodecInfo::class.java,
+            ReflectionHelpers.ClassParameter.from(String::class.java, "OMX.test.avc"),
+            ReflectionHelpers.ClassParameter.from(String::class.java, "OMX.test.avc"),
+            ReflectionHelpers.ClassParameter.from(Int::class.javaPrimitiveType, 0),
+            ReflectionHelpers.ClassParameter.from(Array<android.media.MediaCodecInfo.CodecCapabilities>::class.java, emptyArray()),
+        )
+        renderer.diagnosticCallback = { diagnostics.add(it) }
+        renderer.testCandidateProvider = { _, _, _ ->
+            VideoCodecCandidate("OMX.test.avc", isSoftware = false, info = fakeInfo)
+        }
+        renderer.codecFactory = { name ->
+            val attempt = seenLowLatency.getAndIncrement()
+            FakeCodec(name, events, live, maxLive, failConfigure = attempt < 2)
+        }
+        try {
+            renderer.setResolution(1280, 720)
+            renderer.startSession(sessionId = 50L)
+            renderer.feedFrame(h264Idr(), 1_000_000L, isH265 = false, sessionId = 50L)
+            val firstDiag = diagnostics.single { it.startsWith("video.codec.name ") }
+            assertTrue(firstDiag, firstDiag.contains("try=2"))
+            assertTrue(firstDiag, firstDiag.contains("createMs="))
+            assertTrue(firstDiag, firstDiag.contains("configMs="))
+            assertTrue(firstDiag, firstDiag.contains("startMs="))
+
+            // Second start must jump directly to cached try=2 (1 create instead of 3).
+            val createsBefore = events.count { it == "create:OMX.test.avc" }
+            renderer.startSession(sessionId = 51L)
+            renderer.feedFrame(h264Idr(), 2_000_000L, isH265 = false, sessionId = 51L)
+            val createsAfter = events.count { it == "create:OMX.test.avc" }
+            assertEquals(1, createsAfter - createsBefore)
+            assertEquals(2, DecoderSelector.cachedLadderTry("OMX.test.avc", DecoderSelector.AVC))
+        } finally {
+            renderer.stopSession(sessionId = 51L)
             surface.release()
         }
     }

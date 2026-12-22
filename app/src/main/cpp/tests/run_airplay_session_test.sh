@@ -18,6 +18,7 @@ gcc -std=gnu11 -g -fsanitize=address,undefined -ffunction-sections -fdata-sectio
     -I"$cpp" -I"$work/prepared" -I"$lib" -I"$lib/llhttp" \
     -I"$plist/include" -I"$plist/src" -I"$plist/libcnary/include" \
     "$cpp/tests/airplay_session_test.c" \
+    "$cpp/native_trace.c" \
     "$lib"/{airplay_video,byteutils,compat,http_request,http_response,logger,netutils,raop_ntp,utils}.c \
     "$lib"/llhttp/*.c "$plist"/src/*.c "$plist"/libcnary/node*.c -lm -o "$work/airplay-test"
 "$work/airplay-test"

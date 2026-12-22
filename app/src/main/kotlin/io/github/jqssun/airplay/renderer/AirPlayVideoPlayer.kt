@@ -29,6 +29,7 @@ import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.datasource.HttpDataSource
 import androidx.media3.exoplayer.DecoderReuseEvaluation
+import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.Renderer
@@ -211,6 +212,7 @@ class AirPlayVideoPlayer(private val context: Context) {
         options.userAgent?.let { ua ->
             http.setUserAgent(ua).setConnectTimeoutMs(12_000).setReadTimeoutMs(15_000)
         }
+        builder.setLoadControl(createLoadControl())
         builder.setMediaSourceFactory(
             DefaultMediaSourceFactory(LanAwareDataSource.Factory(DefaultDataSource.Factory(context, http)))
         )
@@ -584,6 +586,19 @@ class AirPlayVideoPlayer(private val context: Context) {
     companion object {
         private const val TAG = "AirPlayVideoPlayer"
         private const val REPORT_INTERVAL_MS = 250L
+        internal const val BUFFER_FOR_PLAYBACK_MS = 1_000
+        internal const val BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MS = 2_000
+
+        @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+        internal fun createLoadControl(): DefaultLoadControl =
+            DefaultLoadControl.Builder()
+                .setBufferDurationsMs(
+                    DefaultLoadControl.DEFAULT_MIN_BUFFER_MS,
+                    DefaultLoadControl.DEFAULT_MAX_BUFFER_MS,
+                    BUFFER_FOR_PLAYBACK_MS,
+                    BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MS,
+                )
+                .build()
 
         // A manifest can advertise video for which this TV has no decoder.
         internal fun isAudioOnly(tracks: Tracks): Boolean =

@@ -79,6 +79,7 @@ import io.github.litecast.dlna.MediaProbe
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.MediaMetadata
 import androidx.media3.datasource.HttpDataSource
+import java.util.IdentityHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -249,7 +250,7 @@ open class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener
     private var _videoPollSuppressed = false
 
     fun videoSessionPending(): Boolean = when (_preparation.value) {
-        Preparation.POLL, Preparation.SCREEN, Preparation.HLS -> true
+        Preparation.POLL, Preparation.SCREEN, Preparation.HLS, Preparation.QUEUE -> true
         else -> false
     }
 
@@ -282,6 +283,12 @@ open class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener
     private var _playerResumed = false
     private var _playerSurfaceReady = false
     private var _playerWindowFocused = false
+    private val _ownerMirrorSurfaces = IdentityHashMap<Any, Surface>()
+    private val _ownerPlaybackSurfaces = IdentityHashMap<Any, Surface>()
+    private var _homeOwner: Any? = null
+    private var _lastPlayerLaunchAtMs = 0L
+    private var _screenPrepForegroundOrigin = false
+    private var _mirrorForegroundOrigin = false
     private var _mirrorGateScheduledSid = 0L
     private val _mirrorGateRunnable = Runnable { _openMirrorHardwareGate() }
 
@@ -376,7 +383,8 @@ open class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener
         maxOf(_mirrorSessionSeq.get(), _announcedPlayId) <= _handledVisualId
 
     internal fun preparingVisualSession() =
-        _preparation.value == Preparation.SCREEN || _preparation.value == Preparation.HLS
+        _preparation.value == Preparation.SCREEN || _preparation.value == Preparation.HLS ||
+            _preparation.value == Preparation.QUEUE
 
     private val _playing = MutableStateFlow(true)
     val playing = _playing.asStateFlow()
@@ -479,13 +487,36 @@ open class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener
 
     internal fun isCurrentPlayer(owner: Any) = _playerOwner === owner
 
+    fun onHomeResumed(owner: Any) {
+        _homeOwner = owner
+    }
+
+    fun onHomePaused(owner: Any) {
+        if (_homeOwner === owner) _homeOwner = null
+    }
+
+    private fun _isLiteCastForeground(): Boolean = _homeOwner != null || _playerResumed
+
     fun onPlayerResumed(owner: Any) {
         if (!isCurrentPlayer(owner)) {
             _suspendMirrorWait()
             _playerWindowFocused = false
             _playerOwner = owner
+            _playerSurfaceReady = false
         }
         _playerResumed = true
+        _lastPlayerLaunchAtMs = 0L
+        val ownedMirror = _ownerMirrorSurfaces[owner]
+        if (ownedMirror != null && ownedMirror.isValid) {
+            videoRenderer.setSurface(ownedMirror)
+            _playerSurfaceReady = true
+        } else if (!videoRenderer.hasDisplaySurface()) {
+            _playerSurfaceReady = false
+        }
+        val ownedPlayback = _ownerPlaybackSurfaces[owner]
+        if (ownedPlayback != null && ownedPlayback.isValid) {
+            airPlayVideoPlayer.setSurface(ownedPlayback)
+        }
         _trace("player.resume")
         _maybeArmMirrorGate()
     }
@@ -493,20 +524,29 @@ open class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener
     fun onPlayerPaused(owner: Any) {
         if (!isCurrentPlayer(owner)) return
         _playerResumed = false
+        _lastPlayerLaunchAtMs = 0L
         // LiteCast: a transient pause can resume without a new window focus callback.
         _trace("player.pause")
         _suspendMirrorWait()
     }
 
     fun onPlayerStopped(owner: Any) {
+        _ownerMirrorSurfaces.remove(owner)?.let { videoRenderer.clearSurface(it) }
+        _ownerPlaybackSurfaces.remove(owner)?.let { airPlayVideoPlayer.clearSurface(it) }
         if (!isCurrentPlayer(owner)) return
         _playerOwner = null
         _playerResumed = false
+        _playerSurfaceReady = false
         _playerWindowFocused = false
+        _lastPlayerLaunchAtMs = 0L
         _suspendMirrorWait()
     }
 
-    fun onPlayerSurfaceReady() {
+    fun onPlayerSurfaceAvailable(owner: Any, surface: Surface, legacyFallback: Boolean = false) {
+        if (legacyFallback && _playerOwner != null) return
+        if (!legacyFallback && _playerOwner != null && !isCurrentPlayer(owner)) return
+        _ownerMirrorSurfaces[owner] = surface
+        videoRenderer.setSurface(surface)
         val wasReady = _playerSurfaceReady
         _playerSurfaceReady = true
         if (!wasReady) {
@@ -516,10 +556,31 @@ open class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener
         _maybeArmMirrorGate()
     }
 
-    fun onPlayerSurfaceDestroyed() {
+    fun onPlayerSurfaceDestroyed(owner: Any, surface: Surface, legacyFallback: Boolean = false) {
+        if (_ownerMirrorSurfaces[owner] === surface) {
+            _ownerMirrorSurfaces.remove(owner)
+        }
+        if (legacyFallback && _playerOwner != null) return
+        videoRenderer.clearSurface(surface)
+        if (!legacyFallback && _playerOwner != null && !isCurrentPlayer(owner)) return
         if (videoRenderer.hasDisplaySurface()) return
         _playerSurfaceReady = false
         _suspendMirrorWait()
+    }
+
+    fun onPlayerPlaybackSurfaceAvailable(owner: Any, surface: Surface, legacyFallback: Boolean = false) {
+        if (legacyFallback && _playerOwner != null) return
+        if (!legacyFallback && _playerOwner != null && !isCurrentPlayer(owner)) return
+        _ownerPlaybackSurfaces[owner] = surface
+        airPlayVideoPlayer.setSurface(surface)
+    }
+
+    fun onPlayerPlaybackSurfaceDestroyed(owner: Any, surface: Surface, legacyFallback: Boolean = false) {
+        if (_ownerPlaybackSurfaces[owner] === surface) {
+            _ownerPlaybackSurfaces.remove(owner)
+        }
+        if (legacyFallback && _playerOwner != null) return
+        airPlayVideoPlayer.clearSurface(surface)
     }
 
     fun onPlayerWindowFocusChanged(owner: Any, hasFocus: Boolean) {
@@ -554,8 +615,10 @@ open class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener
         if (_mirrorGateScheduledSid == sid) return
         _mirrorGateScheduledSid = sid
         _mainHandler.removeCallbacks(_mirrorGateRunnable)
+        val delayMs = mirrorGateDelayMs(_mirrorForegroundOrigin)
         _trace("mirror.gate.wait")
-        _mainHandler.postDelayed(_mirrorGateRunnable, MIRROR_GATE_DELAY_MS)
+        logAirPlayEvent("mirror.gate.wait sid=$sid delayMs=$delayMs foreground=$_mirrorForegroundOrigin")
+        _mainHandler.postDelayed(_mirrorGateRunnable, delayMs)
     }
 
     private fun _cancelPendingMirrorGate() {
@@ -595,7 +658,8 @@ open class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener
         expectedMirrorSessionId: Long? = null,
         reason: String = "unspecified",
     ) {
-        val hadVideo = _videoPlaybackActive.value || _preparation.value == Preparation.HLS
+        val hadVideo = _videoPlaybackActive.value || _preparation.value == Preparation.HLS ||
+            _preparation.value == Preparation.QUEUE
         val currentSid = _activeMirrorSessionId.get()
         if (expectedMirrorSessionId != null && (currentSid == 0L || currentSid != expectedMirrorSessionId)) {
             logAirPlayEvent(
@@ -626,6 +690,9 @@ open class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener
         _playerResumed = false
         _playerSurfaceReady = false
         _playerWindowFocused = false
+        _lastPlayerLaunchAtMs = 0L
+        _screenPrepForegroundOrigin = false
+        _mirrorForegroundOrigin = false
 
         if (hadVideo) {
             _endVideoPlayback("Video stopped: $reason", sync = true)
@@ -1415,9 +1482,15 @@ open class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener
         _mirrorSessionActive = false
         _mirrorGateOpened = false
         _pendingMirrorAudio = null
+        _playerOwner = null
         _playerResumed = false
         _playerSurfaceReady = false
         _playerWindowFocused = false
+        _ownerMirrorSurfaces.clear()
+        _ownerPlaybackSurfaces.clear()
+        _lastPlayerLaunchAtMs = 0L
+        _screenPrepForegroundOrigin = false
+        _mirrorForegroundOrigin = false
         audioRenderer.detachEngine()
         if (nativeHandle != 0L) {
             NativeBridge.nativeStop(nativeHandle)
@@ -1571,7 +1644,7 @@ open class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener
                         _failMirror(id, "mirror_frame_timeout", R.string.lc_error_video_timeout)
                     }
                 }
-                Preparation.HLS -> if (id == _playId) {
+                Preparation.HLS, Preparation.QUEUE -> if (id == _playId) {
                     _endVideoPlayback("AirPlay preparation timed out: $phase")
                     _showAirPlayFailure(R.string.lc_error_video_timeout, "timeout_$phase")
                 }
@@ -1691,12 +1764,34 @@ open class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener
         }
     }
 
+    override fun onVideoPlaylistRemove(playId: Long) {
+        if (playId < _announcedPlayId) return
+        _announcedPlayId = playId
+        _postSender {
+            if (playId != _announcedPlayId || playId <= _mirrorSessionSeq.get()) return@_postSender
+            if (!((_videoPlaybackActive.value && _videoSource.value == VideoSource.AIRPLAY) ||
+                    _preparation.value == Preparation.HLS)
+            ) return@_postSender
+            _handledVisualId = maxOf(_handledVisualId, playId)
+            _playId = playId
+            _videoPlaybackActive.value = false
+            _videoEverReady = false
+            _mainHandler.removeCallbacks(_slowStart)
+            _mainHandler.removeCallbacks(_dlnaFailEnd)
+            _videoError.value = null
+            airPlayVideoPlayer.stop()
+            _prepare(Preparation.QUEUE, playId)
+            logAirPlayEvent("video.playlist.remove playId=$playId seq=${_videoPlaySeq.value}")
+        }
+    }
+
     override fun onVideoPlay(location: String, startPositionSeconds: Float, playId: Long) {
         if (playId < _announcedPlayId) return
         _announcedPlayId = playId
         _postSender {
             if (playId != _announcedPlayId || playId <= _mirrorSessionSeq.get()) return@_postSender
-            if ((playId == _playId && _preparation.value == Preparation.HLS) || _claimAirPlayVideo(playId)) {
+            if ((playId == _playId && (_preparation.value == Preparation.HLS || _preparation.value == Preparation.QUEUE)) ||
+                _claimAirPlayVideo(playId)) {
                 _startAirPlayVideo(location, startPositionSeconds)
             }
         }
@@ -1786,6 +1881,7 @@ open class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener
                 return@_postSender
             } else if (usingScreen || _preparation.value == Preparation.SCREEN) {
                 if (_preparation.value != Preparation.SCREEN) {
+                    _screenPrepForegroundOrigin = _isLiteCastForeground()
                     _clearAirPlayFailure()
                     _stopStandaloneAudio()
                     _prepare(Preparation.SCREEN)
@@ -2085,7 +2181,10 @@ open class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener
         _postSender {
             _pendingMirrorAudio = null
             _hasAudioData.value = false
-            if (_preparation.value == Preparation.SCREEN) _clearPreparation()
+            if (_preparation.value == Preparation.SCREEN) {
+                _screenPrepForegroundOrigin = false
+                _clearPreparation()
+            }
             if (_audioOnly.value) {
                 _setPlaying(false)
                 // A paused music track remains resumable. A silent companion has no such UI.
@@ -2149,6 +2248,12 @@ open class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener
             _cancelPendingMirrorGate()
             val previous = _activeMirrorSessionId.getAndSet(runId)
             if (previous != 0L) logAirPlayEvent("mirror.session.end sid=$previous reason=replaced")
+            _mirrorForegroundOrigin = if (_preparation.value == Preparation.SCREEN) {
+                _screenPrepForegroundOrigin
+            } else {
+                _isLiteCastForeground()
+            }
+            _screenPrepForegroundOrigin = false
             _mirrorSessionId.value = runId
             _mirrorSessionActive = true
             _mirrorGateOpened = false
@@ -2172,6 +2277,7 @@ open class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener
         if (sid == 0L || !_activeMirrorSessionId.compareAndSet(sid, 0L)) return
         _mirrorSessionActive = false
         _mirrorGateOpened = false
+        _mirrorForegroundOrigin = false
         _pendingMirrorAudio = null
         _mirrorSessionId.value = 0L
         _mirroringActive.value = false
@@ -2662,16 +2768,25 @@ open class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener
     private fun launchVisualSession() {
         _mainHandler.post {
             if (_lastPin == null && !currentCastMode().canReturn && _airPlayFailure.value == null) return@post
+            val now = SystemClock.elapsedRealtime()
             // LiteCast: a second singleTask launch pauses the player on some TVs.
-            if (!shouldLaunchPlayerActivity(launchOnConnect = shouldLaunchOnConnect(), playerResumed = _playerResumed)) {
+            if (!shouldLaunchPlayerActivity(
+                    launchOnConnect = shouldLaunchOnConnect(),
+                    playerResumed = _playerResumed,
+                    nowMs = now,
+                    lastLaunchMs = _lastPlayerLaunchAtMs,
+                )
+            ) {
                 _trace("player.launch.skip")
                 return@post
             }
+            _lastPlayerLaunchAtMs = now.coerceAtLeast(1L)
             // LiteCast: the full-screen TV player replaces the upstream activity
             val launchIntent = LiteCast.playerIntent(this)
             try {
                 startActivity(launchIntent)
             } catch (e: Exception) {
+                _lastPlayerLaunchAtMs = 0L
                 Log.w(TAG, "Failed to launch activity", e)
             }
         }
@@ -2725,6 +2840,7 @@ open class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener
         private const val AUDIO_CONFIG_DEBOUNCE_MS = 500L
         private const val SERVER_RESTART_DEBOUNCE_MS = 500L
         private const val MIRROR_GATE_DELAY_MS = 500L
+        private const val MIRROR_GATE_FOREGROUND_DELAY_MS = 50L
         private const val RELEASE_TIMEOUT_MS = 500L
         private const val NETWORK_SETTLE_DELAY_MS = 500L
         private val MDNS_RETRY_DELAYS_MS = longArrayOf(2_000L, 5_000L, 10_000L)
@@ -2736,7 +2852,19 @@ open class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener
     }
 }
 
+internal const val PLAYER_LAUNCH_DEDUP_MS = 800L
+
+internal fun mirrorGateDelayMs(foregroundOrigin: Boolean): Long =
+    if (foregroundOrigin) 50L else 500L
+
 internal fun shouldLaunchPlayerActivity(
     launchOnConnect: Boolean,
     playerResumed: Boolean,
-): Boolean = launchOnConnect && !playerResumed
+    nowMs: Long = 0L,
+    lastLaunchMs: Long = 0L,
+    dedupWindowMs: Long = PLAYER_LAUNCH_DEDUP_MS,
+): Boolean {
+    if (!launchOnConnect || playerResumed) return false
+    if (lastLaunchMs > 0L && nowMs - lastLaunchMs in 0L until dedupWindowMs) return false
+    return true
+}

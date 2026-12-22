@@ -104,6 +104,10 @@ class MirrorFrameGate(private val maxBytes: Int = DEFAULT_MAX_BYTES) {
         return false
     }
 
+    /** Returns the codec of the buffered IDR keyframe without leaving GATED state, or null if none. */
+    fun peekFirstKeyframeH265(): Boolean? =
+        if (state == State.GATED && hasIdr) frames.firstOrNull()?.isH265 else null
+
     /** Transitions GATED -> OPEN and returns the buffered frames (always starting from SPS/PPS + IDR). */
     fun openAndDrain(): List<Frame> {
         if (state != State.GATED) {

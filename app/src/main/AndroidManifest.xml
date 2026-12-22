@@ -59,7 +59,7 @@
             android:exported="true"
             android:theme="@style/Theme.LiteCast"
             android:launchMode="singleTask"
-            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|navigation|keyboard">
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|navigation|keyboard|uiMode|colorMode">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
@@ -76,7 +76,7 @@
             android:taskAffinity="io.github.litecast.player"
             android:excludeFromRecents="true"
             android:noHistory="false"
-            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|navigation|keyboard" />
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|navigation|keyboard|uiMode|colorMode" />
 
         <!-- Upstream receiver UI, kept as the "Advanced" settings screen -->
         <activity

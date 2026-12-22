@@ -81,6 +81,7 @@ class MainViewModel @Inject constructor(app: Application) : AndroidViewModel(app
     private val prefs = app.getSharedPreferences(Prefs.NAME, Context.MODE_PRIVATE)
     private val logFile = File(app.filesDir, "airplay_logs.txt")
     private var service: AirPlayService? = null
+    private val legacyOwner = Any()
     val dacpPlayer: Player? get() = service?.dacpPlayer
 
     fun audioScanBegin(forward: Boolean) {
@@ -277,19 +278,19 @@ class MainViewModel @Inject constructor(app: Application) : AndroidViewModel(app
     }
 
     fun onSurfaceAvailable(surface: Surface) {
-        service?.setVideoSurface(surface)
+        service?.onPlayerSurfaceAvailable(legacyOwner, surface, legacyFallback = true)
     }
 
     fun onSurfaceDestroyed(surface: Surface) {
-        service?.clearVideoSurface(surface)
+        service?.onPlayerSurfaceDestroyed(legacyOwner, surface, legacyFallback = true)
     }
 
     fun onVideoPlaybackSurfaceAvailable(surface: Surface) {
-        service?.setVideoPlaybackSurface(surface)
+        service?.onPlayerPlaybackSurfaceAvailable(legacyOwner, surface, legacyFallback = true)
     }
 
     fun onVideoPlaybackSurfaceDestroyed(surface: Surface) {
-        service?.clearVideoPlaybackSurface(surface)
+        service?.onPlayerPlaybackSurfaceDestroyed(legacyOwner, surface, legacyFallback = true)
     }
 
     fun toggleVideoPlayPause(showOverlay: Boolean = true) = setVideoPlaying(!_videoPlaying.value, showOverlay)

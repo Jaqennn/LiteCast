@@ -265,9 +265,50 @@ class VideoRenderer(ctx: Context) {
         synchronized(lock) {
             if (sessionId != null && sessionId != activeSessionId) return
             if (teardownRequested) return
+            val firstH265 = synchronized(gateLock) {
+                if (teardownRequested || (sessionId != null && sessionId != activeSessionId)) return
+                gate.peekFirstKeyframeH265()
+            }
+            var startupFailure: Exception? = null
+            if (firstH265 != null && videoWidth > 0 && videoHeight > 0 && !recovery.pending &&
+                (codec == null || firstH265 != currentH265)
+            ) {
+                // Keep MirrorFrameGate in State.GATED while starting the codec so feedFrame()
+                // stays on the non-blocking gateLock buffer path until the decoder is ready.
+                try {
+                    startCodec(firstH265)
+                    if (teardownRequested || (sessionId != null && sessionId != activeSessionId)) {
+                        stopCodec()
+                        return
+                    }
+                    check(codec != null) { "video surface unavailable" }
+                } catch (e: Exception) {
+                    if (teardownRequested || (sessionId != null && sessionId != activeSessionId)) {
+                        stopCodec()
+                        return
+                    }
+                    Log.w(TAG, "Video startup failed; retrying after resource release", e)
+                    _emitCodecError("startup", e)
+                    stopCodec()
+                    startupFailure = e
+                }
+            }
             val buffered = synchronized(gateLock) {
                 if (teardownRequested || (sessionId != null && sessionId != activeSessionId)) return
                 gate.openAndDrain()
+            }
+            if (startupFailure != null) {
+                if (buffered.isNotEmpty()) {
+                    val first = buffered.first()
+                    stageCallback?.invoke("video.decoder.retry-scheduled")
+                    recovery.begin(PendingFrame(first.data, first.ptsNs, first.isH265), first.data.size)
+                    for (i in 1 until buffered.size) {
+                        if (teardownRequested || (sessionId != null && sessionId != activeSessionId)) return
+                        val frame = buffered[i]
+                        recovery.append(PendingFrame(frame.data, frame.ptsNs, frame.isH265), frame.data.size)
+                    }
+                }
+                return
             }
             for (frame in buffered) {
                 if (teardownRequested || (sessionId != null && sessionId != activeSessionId)) return
@@ -535,7 +576,8 @@ class VideoRenderer(ctx: Context) {
     }
 
     private fun _startWithLadder(candidate: VideoCodecCandidate, mime: String, s: Surface, h265: Boolean) {
-        var tryNum = 0
+        val cachedTry = DecoderSelector.cachedLadderTry(candidate.name, mime)
+        var tryNum = cachedTry
         while (true) {
             val format = _format(mime, candidate.info)
             val more = if (candidate.info != null) {
@@ -546,10 +588,19 @@ class VideoRenderer(ctx: Context) {
             try {
                 // Defensive release before each configure retry so old instances never linger.
                 stopCodec()
-                _startDecoder(codecFactory(candidate.name), format, s, h265, candidate.isSoftware)
+                val createStartNs = System.nanoTime()
+                val instance = codecFactory(candidate.name)
+                val createMs = (System.nanoTime() - createStartNs) / 1_000_000L
+                _startDecoder(instance, format, s, h265, candidate.isSoftware, tryNum, createMs)
+                DecoderSelector.recordLadderSuccess(candidate.name, mime, tryNum)
                 return
             } catch (e: Exception) {
-                if (!more) throw e
+                if (!more) {
+                    if (cachedTry > 0) {
+                        DecoderSelector.recordLadderSuccess(candidate.name, mime, 0)
+                    }
+                    throw e
+                }
                 Log.w(TAG, "configure try $tryNum failed (${candidate.name}): $format", e)
                 tryNum++
             }
@@ -573,10 +624,24 @@ class VideoRenderer(ctx: Context) {
         }
     }
 
-    private fun _startDecoder(c: VideoCodecHandle, format: MediaFormat, surface: Surface, h265: Boolean, isSoftware: Boolean) {
+    private fun _startDecoder(
+        c: VideoCodecHandle,
+        format: MediaFormat,
+        surface: Surface,
+        h265: Boolean,
+        isSoftware: Boolean,
+        tryNum: Int = 0,
+        createMs: Long = 0L,
+    ) {
+        val configMs: Long
+        val startMs: Long
         try {
+            val configStartNs = System.nanoTime()
             c.configure(format, surface)
+            configMs = (System.nanoTime() - configStartNs) / 1_000_000L
+            val startStartNs = System.nanoTime()
             c.start()
+            startMs = (System.nanoTime() - startStartNs) / 1_000_000L
         } catch (e: Exception) {
             try { c.stop() } catch (_: Exception) {}
             try { c.release() } catch (_: Exception) {}
@@ -587,7 +652,8 @@ class VideoRenderer(ctx: Context) {
         codecName = (if (h265) "H.265" else "H.264") + " (${c.name})"
         stageCallback?.invoke("codec.start")
         diagnosticCallback?.invoke(
-            "video.codec.name codec=$codecName size=${videoWidth}x${videoHeight} sw=$isSoftware sid=$activeSessionId"
+            "video.codec.name codec=$codecName size=${videoWidth}x${videoHeight} sw=$isSoftware " +
+                "try=$tryNum createMs=$createMs configMs=$configMs startMs=$startMs sid=$activeSessionId"
         )
     }
 

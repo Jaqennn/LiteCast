@@ -15,4 +15,13 @@ class PlayerLaunchGuardTest {
         assertFalse(shouldLaunchPlayerActivity(launchOnConnect = false, playerResumed = false))
         assertFalse(shouldLaunchPlayerActivity(launchOnConnect = false, playerResumed = true))
     }
+
+    @Test
+    fun deduplicatesRapidRepeatedLaunchesWithin800msWindow() {
+        assertFalse(shouldLaunchPlayerActivity(launchOnConnect = true, playerResumed = false, nowMs = 1_000L, lastLaunchMs = 1_000L))
+        assertFalse(shouldLaunchPlayerActivity(launchOnConnect = true, playerResumed = false, nowMs = 1_799L, lastLaunchMs = 1_000L))
+        assertTrue(shouldLaunchPlayerActivity(launchOnConnect = true, playerResumed = false, nowMs = 1_800L, lastLaunchMs = 1_000L))
+        assertTrue(shouldLaunchPlayerActivity(launchOnConnect = true, playerResumed = false, nowMs = 500L, lastLaunchMs = 0L))
+        assertTrue(shouldLaunchPlayerActivity(launchOnConnect = true, playerResumed = false, nowMs = 100L, lastLaunchMs = 1_000L))
+    }
 }
