@@ -37,8 +37,8 @@ android {
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         minSdk = 21
         targetSdk = 37
-        versionCode = 22
-        versionName = "0.3.6"
+        versionCode = 23
+        versionName = "0.3.7"
 
         externalNativeBuild {
             cmake {
