@@ -18,7 +18,11 @@ import java.net.NetworkInterface
 import java.net.ServerSocket
 import java.net.Socket
 import java.security.SecureRandom
+import java.text.SimpleDateFormat
+import java.util.Collections
+import java.util.Date
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
@@ -134,20 +138,20 @@ internal object LanIpSelector {
     }
 }
 
-/**
- * Ephemeral, zero-dependency HTTP server that serves a self-contained mobile web page
- * allowing the user to copy the full diagnostic log with one tap on the same LAN.
- */
+/** Both the mobile page and the text attachment share one frozen, redacted report. */
 internal class LogShareServer private constructor(
     private val serverSocket: ServerSocket,
     val url: String,
     val token: String,
     private val htmlBytes: ByteArray,
+    private val reportBytes: ByteArray,
+    private val fileName: String,
 ) : Closeable {
 
     val port: Int get() = serverSocket.localPort
     private val expectedPath = "/log/$token"
     private val closed = AtomicBoolean(false)
+    private val clients = Collections.newSetFromMap(ConcurrentHashMap<Socket, Boolean>())
     private val workers: ExecutorService = Executors.newFixedThreadPool(4) { runnable ->
         Thread(runnable, "LiteCast-LogShare-Worker").apply { isDaemon = true }
     }
@@ -166,13 +170,22 @@ internal class LogShareServer private constructor(
             } catch (_: Exception) {
                 break
             }
+            clients.add(client)
             if (closed.get()) {
+                clients.remove(client)
                 runCatching { client.close() }
                 break
             }
             try {
-                workers.execute { handleClient(client) }
+                workers.execute {
+                    try {
+                        handleClient(client)
+                    } finally {
+                        clients.remove(client)
+                    }
+                }
             } catch (_: Exception) {
+                clients.remove(client)
                 runCatching { client.close() }
             }
         }
@@ -192,8 +205,9 @@ internal class LogShareServer private constructor(
                 val path = rawTarget.substringBefore('?')
 
                 val out = s.getOutputStream()
+                val readable = method == "GET" || method == "HEAD"
                 when {
-                    (method == "GET" || method == "HEAD") && path == expectedPath -> {
+                    readable && path == expectedPath -> {
                         writeResponse(
                             out = out,
                             status = "200 OK",
@@ -202,7 +216,17 @@ internal class LogShareServer private constructor(
                             sendBody = method == "GET",
                         )
                     }
-                    (method == "GET" || method == "HEAD") && path == "/favicon.ico" -> {
+                    readable && path == "$expectedPath/report.txt" -> {
+                        writeResponse(
+                            out = out,
+                            status = "200 OK",
+                            contentType = "text/plain; charset=utf-8",
+                            body = reportBytes,
+                            sendBody = method == "GET",
+                            attachment = fileName,
+                        )
+                    }
+                    readable && path == "/favicon.ico" -> {
                         writeResponse(
                             out = out,
                             status = "204 No Content",
@@ -253,14 +277,20 @@ internal class LogShareServer private constructor(
         contentType: String?,
         body: ByteArray,
         sendBody: Boolean,
+        attachment: String? = null,
     ) {
         val headers = buildString {
             append("HTTP/1.1 ").append(status).append("\r\n")
             if (contentType != null) {
                 append("Content-Type: ").append(contentType).append("\r\n")
             }
+            if (attachment != null) {
+                append("Content-Disposition: attachment; filename=\"").append(attachment).append("\"\r\n")
+            }
             append("Content-Length: ").append(body.size).append("\r\n")
             append("Cache-Control: no-store, max-age=0\r\n")
+            append("X-Content-Type-Options: nosniff\r\n")
+            append("Referrer-Policy: no-referrer\r\n")
             append("Connection: close\r\n")
             append("\r\n")
         }
@@ -275,6 +305,9 @@ internal class LogShareServer private constructor(
         if (!closed.compareAndSet(false, true)) return
         runCatching { serverSocket.close() }
         workers.shutdownNow()
+        // An interrupted worker can still be blocked in a socket read or attachment write.
+        clients.forEach { client -> runCatching { client.close() } }
+        clients.clear()
         // A blocked accept() can keep the port listening briefly after close() returns.
         // Wait for that thread to unwind, with a short bound since the UI can call close().
         try {
@@ -295,20 +328,23 @@ internal class LogShareServer private constructor(
 
         fun start(
             hostIp: String,
-            deviceSummary: String,
-            fullLogText: String,
+            report: DiagnosticExport,
             token: String = generateToken(),
         ): LogShareServer {
-            val ss = ServerSocket(0).apply { reuseAddress = true }
+            require(token.matches(Regex("[0-9a-f]{32}")))
+            val stamp = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.ROOT).format(Date(report.capturedAtMs))
+            val html = buildPageHtml(report, token).toByteArray(Charsets.UTF_8)
+            val text = report.fullText.toByteArray(Charsets.UTF_8)
+            // Only the address shown on the TV should serve the report on a multi-homed device.
+            val ss = ServerSocket(0, 50, InetAddress.getByName(hostIp)).apply { reuseAddress = true }
             val url = "http://$hostIp:${ss.localPort}/log/$token"
-            val html = buildPageHtml(deviceSummary, fullLogText).toByteArray(Charsets.UTF_8)
-            return LogShareServer(ss, url, token, html)
+            return LogShareServer(ss, url, token, html, text, "LiteCast-$stamp.txt")
         }
 
         internal fun generateToken(): String {
-            val bytes = ByteArray(4)
+            val bytes = ByteArray(16)
             RANDOM.nextBytes(bytes)
-            val hex = CharArray(8)
+            val hex = CharArray(bytes.size * 2)
             val digits = "0123456789abcdef"
             for (i in bytes.indices) {
                 val v = bytes[i].toInt() and 0xFF
@@ -331,87 +367,116 @@ internal class LogShareServer private constructor(
             }
         }
 
-        internal fun buildPageHtml(deviceSummary: String, fullLogText: String): String {
-            val safeSummary = escapeHtml(deviceSummary)
-            val safeLog = escapeHtml(fullLogText)
+        private fun buildPageHtml(report: DiagnosticExport, token: String): String {
+            val compact = escapeHtml(report.compactText)
+            val full = escapeHtml(report.fullText)
             return """<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
-<title>轻投 LiteCast 日志</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>轻投 LiteCast · 诊断日志</title>
 <style>
 *{box-sizing:border-box}
-body{margin:0;padding:16px;background:#0e1217;color:#f2f4f7;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"PingFang SC","Microsoft YaHei",sans-serif}
-.wrap{max-width:720px;margin:0 auto}
-.card{background:#171d25;border:1px solid #283240;border-radius:14px;padding:16px;margin-bottom:14px}
-h1{margin:0 0 8px;font-size:18px;font-weight:600}
-.meta{margin:0;font-size:13px;line-height:1.5;color:#9aa7b8;word-break:break-word}
-.btn{display:block;width:100%;padding:14px 18px;border:0;border-radius:12px;background:#22c58b;color:#04140e;font-size:16px;font-weight:700;cursor:pointer;-webkit-tap-highlight-color:transparent}
-.btn:active{opacity:.88}
-.btn.done{background:#176c54;color:#e8fff6}
-.status{margin:10px 0 0;font-size:13px;color:#9aa7b8;text-align:center;min-height:18px}
-.status.ok{color:#5eead4}
-.status.warn{color:#fbbf24}
-textarea{width:100%;min-height:56vh;padding:12px;border:1px solid #283240;border-radius:12px;background:#11161d;color:#e5ebf2;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px;line-height:1.55;resize:vertical}
+body{margin:0;background:#0e1319;color:#eff4f8;font:16px/1.65 -apple-system,BlinkMacSystemFont,"PingFang SC","Noto Sans CJK SC","Microsoft YaHei",sans-serif;font-variant-numeric:tabular-nums}
+main{max-width:680px;margin:auto;padding:20px 16px 36px}
+h1{font-size:19px;line-height:1.4;margin:0 0 14px}
+h1 span{color:#72e3bd;margin-right:10px}
+#overview,pre,textarea{white-space:pre-wrap;word-wrap:break-word;overflow-wrap:anywhere}
+#overview{font-size:15px;margin-bottom:18px}
+.action{display:block;width:100%;min-height:48px;padding:11px 8px;border-radius:10px;text-align:center;color:#ecf4fa;background:#1a232c;border:1px solid #45535f;font:inherit;cursor:pointer;text-decoration:none}
+button.action{display:none}
+#copyBtn{background:#76e8bc;color:#062c22;border:0;font-weight:700}
+.action:active{opacity:.82}
+:focus{outline:3px solid #ffda83;outline-offset:3px}
+.status{color:#c2d0dc;margin:6px 0 14px;font-size:14px;line-height:1.55;text-align:center}
+.ok{color:#7af1cf}
+.warn{color:#ffda83}
+details{margin-top:6px}
+summary{padding:12px 0;min-height:48px;cursor:pointer;color:#c2d0dc;font-size:15px}
+details p{margin:0 0 12px;font-size:14px;color:#c2d0dc}
+pre,textarea{font:14px/1.6 ui-monospace,SFMono-Regular,Consolas,monospace}
+pre{border-top:1px solid #37434d;margin:8px 0 0;padding-top:14px;color:#d9e4ec}
+textarea{display:block;width:100%;height:24em;resize:vertical;padding:12px;margin:8px 0 14px;color:inherit;background:#151c24;border:1px solid #45535f;border-radius:8px;font-size:16px}
+.split #compact{position:fixed;top:0;left:0;width:1px;height:1px;opacity:0;padding:0;border:0;margin:0;pointer-events:none}
+#overview,#timeline{display:none}
+.split #overview,.split #timeline:not(:empty){display:block}
 </style>
 </head>
 <body>
-<div class="wrap">
-  <div class="card">
-    <h1>轻投 LiteCast · 问题日志</h1>
-    <p class="meta">$safeSummary</p>
-  </div>
-  <div class="card">
-    <button id="copyBtn" class="btn" type="button">一键复制全部日志</button>
-    <p id="status" class="status">复制后可直接粘贴发送到 GitHub Issues 或私信轻投作者</p>
-  </div>
-  <textarea id="logText" readonly>$safeLog</textarea>
-</div>
+<main>
+  <h1><span>轻投 LiteCast</span>诊断日志</h1>
+  <div id="overview"></div>
+  <button id="copyBtn" class="action" type="button">复制精简日志（${report.compactText.length} 字）</button>
+  <p id="status" class="status" role="status">长按下方文本框可复制精简日志</p>
+  <textarea id="compact" readonly inputmode="none" spellcheck="false" aria-label="精简日志">$compact</textarea>
+  <a class="action" href="/log/$token/report.txt">下载完整日志 (.txt)</a>
+  <details>
+    <summary>下载受限？查看/复制完整日志</summary>
+    <p>下载时请保持电视二维码页面开启。若未开始下载，可在系统浏览器中打开，或直接复制下方全文。</p>
+    <button id="copyFull" class="action" type="button">复制完整日志</button>
+    <p id="fullStatus" class="status" role="status">也可长按下方文本框复制</p>
+    <textarea id="full" readonly inputmode="none" spellcheck="false" aria-label="完整日志">$full</textarea>
+  </details>
+  <pre id="timeline"></pre>
+</main>
 <script>
 (function(){
-  var btn = document.getElementById('copyBtn');
-  var status = document.getElementById('status');
-  var ta = document.getElementById('logText');
-  function selectAll(){
-    ta.focus();
-    ta.select();
-    try{ ta.setSelectionRange(0, 999999); }catch(e){}
-  }
-  function onSuccess(){
-    btn.textContent = '已复制，可直接粘贴发送';
-    btn.className = 'btn done';
-    status.textContent = '完整日志已复制到剪贴板';
-    status.className = 'status ok';
-  }
-  function onManual(){
-    selectAll();
-    status.textContent = '请长按下方文本框复制';
-    status.className = 'status warn';
-  }
-  function fallbackCopy(){
-    var prev = ta.readOnly;
-    ta.readOnly = false;
-    selectAll();
-    var ok = false;
-    try{ ok = document.execCommand('copy'); }catch(e){ ok = false; }
-    ta.readOnly = prev;
-    if(ok){
-      try{ ta.setSelectionRange(0, 0); }catch(e){}
-      try{ if(window.getSelection) window.getSelection().removeAllRanges(); }catch(e){}
-      try{ ta.blur(); }catch(e){}
+  var compact = document.getElementById('compact');
+  var parts = compact.value.split('\n\n');
+  document.getElementById('overview').textContent = parts.shift();
+  document.getElementById('timeline').textContent = parts.join('\n\n');
+  document.body.className = 'split';
+  compact.tabIndex = -1;
+  document.getElementById('status').textContent = '可直接粘贴到私信或 GitHub Issues';
+
+  function bindCopy(button, ta, statusId){
+    var btn = document.getElementById(button);
+    var status = document.getElementById(statusId);
+    function selectAll(){
+      ta.focus();
+      try{ ta.select(); }catch(e){}
+      try{ ta.setSelectionRange(0, ta.value.length); }catch(e){}
     }
-    return ok;
-  }
-  btn.addEventListener('click', function(){
-    if(window.isSecureContext && navigator.clipboard && typeof navigator.clipboard.writeText === 'function'){
-      navigator.clipboard.writeText(ta.value).then(onSuccess, function(){
-        if(fallbackCopy()) onSuccess(); else onManual();
-      });
-    }else{
-      if(fallbackCopy()) onSuccess(); else onManual();
+    function onSuccess(){
+      status.textContent = ta === compact ? '已复制，可直接粘贴发送' : '完整日志已复制到剪贴板';
+      status.className = 'status ok';
     }
-  });
+    function fallbackCopy(){
+      var ok = false;
+      try{
+        ta.readOnly = false;
+        selectAll();
+        ok = document.execCommand('copy');
+      }catch(e){}finally{
+        ta.readOnly = true;
+      }
+      if(ok){
+        ta.blur();
+        onSuccess();
+      }else{
+        if(ta === compact){
+          document.body.className = '';
+          ta.tabIndex = 0;
+        }
+        status.textContent = '请长按下方文本框，选择全选并复制';
+        status.className = 'status warn';
+        selectAll();
+      }
+    }
+    btn.addEventListener('click',function(){
+      try{
+        if(window.isSecureContext && navigator.clipboard && navigator.clipboard.writeText){
+          navigator.clipboard.writeText(ta.value).then(onSuccess, fallbackCopy);
+          return;
+        }
+      }catch(e){}
+      fallbackCopy();
+    });
+    btn.style.display = 'block';
+  }
+  bindCopy('copyBtn',compact,'status');
+  bindCopy('copyFull',document.getElementById('full'),'fullStatus');
 })();
 </script>
 </body>

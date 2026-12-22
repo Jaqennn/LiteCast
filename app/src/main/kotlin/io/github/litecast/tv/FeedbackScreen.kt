@@ -106,18 +106,14 @@ internal fun FeedbackScreen(onBack: () -> Unit) {
         }
     }
 
-    val deviceSummary = remember(info) {
-        "${info.brand} / ${info.model} · ${info.android} · LiteCast ${info.app}"
-    }
-
     FeedbackContent(
         info = info,
         report = report,
         liveTrace = liveTrace,
-        airPlayEvents = airPlayEvents,
-        dlnaEvents = dlnaEvents,
+        airPlayEvents = remember(airPlayEvents) { airPlayEvents.map { it.line } },
+        dlnaEvents = remember(dlnaEvents) { dlnaEvents.map { it.line } },
         qrUrl = activeServer?.url,
-        onOpenQr = { fullText ->
+        onOpenQr = {
             closeQrShare()
             val gen = shareGen.incrementAndGet()
             val appContext = context.applicationContext ?: context
@@ -128,23 +124,21 @@ internal fun FeedbackScreen(onBack: () -> Unit) {
                     Toast.makeText(context, R.string.lc_diag_qr_no_network, Toast.LENGTH_SHORT).show()
                     return@launch
                 }
-                val started = withContext(Dispatchers.IO) {
-                    runCatching {
-                        LogShareServer.start(
-                            hostIp = lanIp,
-                            deviceSummary = deviceSummary,
-                            fullLogText = fullText,
-                        )
-                    }.getOrNull()
-                }
-                if (gen != shareGen.get()) {
-                    started?.close()
-                    return@launch
-                }
-                if (started != null) {
-                    activeServer = started
-                } else {
-                    Toast.makeText(context, R.string.lc_diag_qr_start_failed, Toast.LENGTH_SHORT).show()
+                var pending: LogShareServer? = null
+                try {
+                    withContext(Dispatchers.IO) {
+                        pending = runCatching { Diagnostics.share(appContext, lanIp) }.getOrNull()
+                    }
+                    if (gen != shareGen.get()) return@launch
+                    if (pending == null) {
+                        Toast.makeText(context, R.string.lc_diag_qr_start_failed, Toast.LENGTH_SHORT).show()
+                    } else {
+                        activeServer = pending
+                        pending = null
+                    }
+                } finally {
+                    // Cancellation while dispatching back to the UI must not leak a listening socket.
+                    pending?.close()
                 }
             }
         },
@@ -164,7 +158,7 @@ internal fun FeedbackContent(
     dlnaEvents: List<String> = emptyList(),
     airPlayEvents: List<String> = emptyList(),
     qrUrl: String? = null,
-    onOpenQr: ((String) -> Unit)? = null,
+    onOpenQr: (() -> Unit)? = null,
     onDismissQr: () -> Unit = {},
     onBack: () -> Unit,
 ) {
@@ -188,18 +182,6 @@ internal fun FeedbackContent(
             else -> R.string.lc_diag_start
         }
     )
-
-    val deviceCopyHeader = remember(info) {
-        "${info.brand} / ${info.model}\n${info.android}\nLiteCast ${info.app}"
-    }
-    val fullCopyText = remember(report, deviceCopyHeader, liveStagesSection) {
-        when {
-            report != null && liveStagesSection.isNotEmpty() -> "${report.text()}\n\n$liveStagesSection"
-            report != null -> report.text()
-            liveStagesSection.isNotEmpty() -> "$deviceCopyHeader\n\n$liveStagesSection"
-            else -> deviceCopyHeader
-        }
-    }
 
     var page by remember(report?.id) { mutableIntStateOf(0) }
     var hadQrDialog by remember { mutableStateOf(false) }
@@ -334,7 +316,7 @@ internal fun FeedbackContent(
                 PillButton(
                     text = stringResource(R.string.lc_diag_qr),
                     modifier = Modifier.focusRequester(qrButtonFocus),
-                    onClick = { onOpenQr?.invoke(fullCopyText) },
+                    onClick = { onOpenQr?.invoke() },
                 )
             }
         }

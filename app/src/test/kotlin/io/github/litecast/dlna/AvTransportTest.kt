@@ -60,6 +60,23 @@ class AvTransportTest {
     }
 
     @Test
+    fun mediaLogsNeverContainUriHostsOrParseInputs() {
+        val events = mutableListOf<String>()
+        av = AvTransport(host, scheduler, { now }, { events += it }, {})
+        setUri(url)
+        assertEquals(url, av.currentUri)
+        assertTrue(events.contains("DLNA: received media mime=video/mp4"))
+        try {
+            setUri("https://hidden.example/path with spaces?token=secret", "")
+            fail("expected invalid URI")
+        } catch (error: Dlna.Fault) {
+            assertEquals(714, error.code)
+        }
+        assertTrue(events.any { it.contains("URI parse failed") })
+        assertTrue(events.none { "cdn.example" in it || "hidden.example" in it || "token=" in it })
+    }
+
+    @Test
     fun setUriPreloadsPausedThenPlayResumesWithoutReloading() {
         setUri()
         assertEquals(listOf("load:$url:false:${MediaProbe.HLS}:1818黄金眼"), host.calls)

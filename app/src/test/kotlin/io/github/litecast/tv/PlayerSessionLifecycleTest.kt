@@ -16,6 +16,7 @@ import io.github.jqssun.airplay.service.CastMode
 import io.github.jqssun.airplay.service.Preparation
 import io.github.litecast.dlna.AvTransport
 import io.github.jqssun.airplay.service.AirPlayService
+import io.github.litecast.diagnostics.DiagnosticProtocol
 import io.github.litecast.diagnostics.Diagnostics
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -133,7 +134,7 @@ class PlayerSessionLifecycleTest {
             assertEquals(sid2, service.mirrorSessionId.value)
             assertTrue(
                 Diagnostics.airPlayEvents.value.any {
-                    it.contains("player.release.ignored") && it.contains("expectedSid=$sid1")
+                    it.text.contains("player.release.ignored") && it.text.contains("expectedSid=$sid1")
                 }
             )
 
@@ -145,6 +146,9 @@ class PlayerSessionLifecycleTest {
             )
             assertFalse(service.mirroringActive.value)
             assertEquals(0L, service.mirrorSessionId.value)
+            val session = Diagnostics.sessions.snapshot().first()
+            assertEquals(sid2, session.id)
+            assertEquals("user_leave", session.endReason)
         } finally {
             controller.destroy()
         }
@@ -320,6 +324,12 @@ class PlayerSessionLifecycleTest {
         assertEquals(Preparation.MIRROR_FRAME, preparation.value)
         assertEquals(23L, mirrorSessionId.value)
         assertNull(airPlayFailure.value)
+        val sessions = Diagnostics.sessions.snapshot()
+        assertEquals(DiagnosticProtocol.MIRROR, sessions.first().protocol)
+        assertEquals(23L, sessions.first().id)
+        assertNull(sessions.first().endedAtMs)
+        assertEquals(DiagnosticProtocol.VIDEO, sessions[1].protocol)
+        assertEquals("timeout_HLS", sessions[2].lastError)
     }
 
     @Test
@@ -342,7 +352,8 @@ class PlayerSessionLifecycleTest {
         assertFalse(videoPlaybackActive.value)
         assertEquals(CastMode.ERROR, currentCastMode())
         assertTrue(airPlayFailure.value!!.isNotBlank())
-        assertTrue(Diagnostics.airPlayEvents.value.none { "secret" in it || "http://" in it })
+        assertTrue(Diagnostics.airPlayEvents.value.none { "secret" in it.text || "http://" in it.text })
+        assertEquals("ERROR_CODE_DECODER_INIT_FAILED", Diagnostics.sessions.snapshot().first().lastError)
         onConnectionInit()
         onMirrorRunning(true, 33)
         main.idleFor(6, TimeUnit.SECONDS)
@@ -389,6 +400,15 @@ class PlayerSessionLifecycleTest {
         }
         main.idle()
         assertTrue(canFinishIdle())
+        // Generic video.end and player.mode still use the AirPlay event buffer.
+        Diagnostics.appendAirPlay("player.mode selected=IDLE reason=mode=IDLE")
+        Diagnostics.appendDlna("SSDP search from 192.168.1.2")
+        val history = Diagnostics.sessions.snapshot()
+        assertEquals(DiagnosticProtocol.DLNA, history.first().protocol)
+        assertEquals(videoPlaySeq.value, history.first().id)
+        assertEquals("DLNA stopped (local)", history.first().endReason)
+        assertEquals(DiagnosticProtocol.VIDEO, history[1].protocol)
+        assertEquals("replaced", history[1].endReason)
     }
 
     @Test
@@ -397,6 +417,7 @@ class PlayerSessionLifecycleTest {
         onConnectionDestroy()
         main.idle()
         assertEquals(CastMode.ERROR, currentCastMode())
+        assertEquals("mirror_start_1", Diagnostics.sessions.snapshot().first().lastError)
         assertFalse(currentCastMode().canReturn)
         main.idleFor(5, TimeUnit.SECONDS)
         assertTrue(canFinishIdle())
@@ -465,9 +486,9 @@ class PlayerSessionLifecycleTest {
         onVideoData(idr, 0L, false, 71)
         repeat(3) { onVideoData(idr, 0L, false, 72) }
         main.idle()
-        val inputs = Diagnostics.airPlayEvents.value.filter { "video.input.first" in it }
+        val inputs = Diagnostics.airPlayEvents.value.filter { "video.input.first" in it.text }
         assertEquals(1, inputs.size)
-        assertTrue("sid=72" in inputs.single())
+        assertTrue("sid=72" in inputs.single().text)
         assertEquals(72L, mirrorSessionId.value)
         onMirrorRunning(true, 73)
         onConnectionDestroy()
@@ -508,7 +529,7 @@ class PlayerSessionLifecycleTest {
             main.idle()
             assertTrue(canFinishIdle())
         }
-        assertTrue(Diagnostics.airPlayEvents.value.none { "exo.init" in it })
+        assertTrue(Diagnostics.airPlayEvents.value.none { "exo.init" in it.text })
     }
 
     @Test
@@ -617,6 +638,10 @@ class PlayerSessionLifecycleTest {
             main.idleFor(200, TimeUnit.MILLISECONDS)
             assertEquals(Preparation.NONE, preparation.value)
             assertEquals(CastMode.ERROR, currentCastMode())
+            val session = Diagnostics.sessions.snapshot().first()
+            assertEquals(DiagnosticProtocol.VIDEO, session.protocol)
+            assertEquals(videoPlaySeq.value, session.id)
+            assertEquals("timeout_QUEUE", session.lastError)
         }
     }
 
@@ -954,8 +979,8 @@ class PlayerSessionLifecycleTest {
         Diagnostics.appendDlna("DLNA SetAVTransportURI CurrentURIMetaData=<DIDL>private-title</DIDL>")
         val combined = Diagnostics.feedbackStages(
             airPlay = "1700000000.000 tid=100 mirror.session.start",
-            dlnaEvents = Diagnostics.dlnaEvents.value + "12:00:00 DLNA ready",
-            airPlayEvents = Diagnostics.airPlayEvents.value,
+            dlnaEvents = Diagnostics.dlnaEvents.value.map { it.line } + "12:00:00 DLNA ready",
+            airPlayEvents = Diagnostics.airPlayEvents.value.map { it.line },
         )
         assertTrue(combined.contains("server.bind.ok"))
         assertTrue(combined.contains("mdns.register.ok"))

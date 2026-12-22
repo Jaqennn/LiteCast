@@ -21,7 +21,6 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
 import io.github.jqssun.airplay.R
-import io.github.litecast.DeviceInfo
 import io.github.litecast.diagnostics.Diagnostics
 import io.github.litecast.diagnostics.LanIpSelector
 import io.github.litecast.diagnostics.LogShareServer
@@ -57,13 +56,11 @@ class DiagnosticActivity : Activity() {
         })
         val stages = Diagnostics.feedbackStages(
             Diagnostics.nativeTraceText(),
-            Diagnostics.dlnaEvents.value,
-            Diagnostics.airPlayEvents.value,
+            Diagnostics.dlnaEvents.value.map { it.line },
+            Diagnostics.airPlayEvents.value.map { it.line },
         )
         val liveStages = if (stages.isEmpty()) "" else "\n\n$stages"
         val fullText = (report?.text() ?: Diagnostics.device(this)) + liveStages
-        val deviceInfo = DeviceInfo.current(this)
-        val deviceSummary = "${deviceInfo.brand} / ${deviceInfo.model} · ${deviceInfo.android} · LiteCast ${deviceInfo.app}"
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(36), dp(24), dp(36), dp(24))
@@ -82,7 +79,7 @@ class DiagnosticActivity : Activity() {
         val actions = LinearLayout(this).apply { setPadding(0, dp(12), 0, 0) }
         previous = button(R.string.lc_diag_previous) { page--; render() }
         next = button(R.string.lc_diag_next) { page++; render() }
-        val qrShare = button(R.string.lc_diag_qr) { openQrShare(deviceSummary, fullText) }
+        val qrShare = button(R.string.lc_diag_qr) { openQrShare() }
         val back = button(R.string.lc_feedback_back) { finish() }
         val buttons = mutableListOf(previous, next, qrShare, back)
         if (recovery) buttons.add(button(R.string.lc_diag_retry) {
@@ -105,7 +102,7 @@ class DiagnosticActivity : Activity() {
         }
     }
 
-    private fun openQrShare(deviceSummary: String, fullText: String) {
+    private fun openQrShare() {
         stopQrShare()
         val gen = qrShareGen.incrementAndGet()
         val appContext = applicationContext ?: this
@@ -119,7 +116,8 @@ class DiagnosticActivity : Activity() {
                 }
                 return@Thread
             }
-            val server = runCatching { LogShareServer.start(lanIp, deviceSummary, fullText) }.getOrNull()
+            if (gen != qrShareGen.get()) return@Thread
+            val server = runCatching { Diagnostics.share(appContext, lanIp) }.getOrNull()
             if (server == null) {
                 runOnUiThread {
                     if (gen != qrShareGen.get() || isFinishing || isDestroyed) return@runOnUiThread

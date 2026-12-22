@@ -213,7 +213,7 @@ class AvTransport(
             trackMetadata = DlnaTrackMetadata()
             return
         }
-        val parsed = runCatching { URI(uri) }.onFailure { log("DLNA media URI parse failed: $it") }.getOrNull()
+        val parsed = runCatching { URI(uri) }.onFailure { log("DLNA media URI parse failed: ${it.javaClass.simpleName}") }.getOrNull()
         val scheme = parsed?.scheme?.lowercase(Locale.ROOT)
         if (parsed == null || scheme !in setOf("http", "https") || parsed.host.isNullOrEmpty() || parsed.userInfo != null ||
             MediaProbe.isLoopbackOrUnspecifiedHost(parsed.host)
@@ -235,7 +235,7 @@ class AvTransport(
         val declared = MediaProbe.mime(Xml.resourceMime(meta, uri))
         mime = MediaProbe.initialMime(uri, declared)
         desiredPlay = false
-        log("DLNA: received media from ${parsed.host}" + if (declared.isEmpty()) "" else " ($declared)")
+        log("DLNA: received media" + if (declared.isEmpty()) "" else " mime=$declared")
         // Preload paused so Play starts instantly; senders that never send Play get auto-play.
         beginLoad(autoPlay = false)
         autoPlayArmed = true

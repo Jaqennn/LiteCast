@@ -15,10 +15,20 @@ import java.net.ConnectException
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
+import java.net.SocketException
+import java.util.Calendar
 import java.util.concurrent.Callable
 import java.util.concurrent.Executors
 
 class LogShareServerTest {
+
+    private val token = "a1b2c3d4".repeat(4)
+    private val route = "/log/$token"
+    private fun report(compact: String, full: String) = DiagnosticExport(
+        compactText = compact,
+        fullText = full,
+        capturedAtMs = Calendar.getInstance().apply { set(2026, Calendar.DECEMBER, 22, 9, 8, 7) }.timeInMillis,
+    )
 
     private data class HttpResp(val statusLine: String, val headers: String, val body: String)
 
@@ -41,28 +51,41 @@ class LogShareServerTest {
 
     @Test
     fun servesValidTokenRejectsInvalidAndHandlesFavicon() {
-        val summary = "Sony / BRAVIA 4K · Android 9 · LiteCast 0.2.7"
-        val logText = "设备信息：索尼电视\n<script>alert(\"xss\")</script> & stage=ok\nqueue_ms=85"
-        val server = LogShareServer.start("127.0.0.1", summary, logText, token = "a1b2c3d4")
+        val summary = "索尼 · Android 9\nDLNA\n\nvideo.end </textarea><img src=x onerror='bad()'>"
+        val logText = "设备信息：索尼电视\n</textarea><script>alert(\"xss\")</script> & stage=ok\nqueue_ms=85"
+        val server = LogShareServer.start("127.0.0.1", report(summary, logText), token)
         try {
-            assertEquals("http://127.0.0.1:${server.port}/log/a1b2c3d4", server.url)
+            assertEquals("http://127.0.0.1:${server.port}$route", server.url)
 
-            val ok = rawRequest(server.port, "GET", "/log/a1b2c3d4")
+            val ok = rawRequest(server.port, "GET", route)
             assertEquals("HTTP/1.1 200 OK", ok.statusLine)
             assertTrue(ok.headers.contains("Content-Type: text/html; charset=utf-8"))
             assertTrue(ok.headers.contains("Connection: close"))
+            assertTrue(ok.headers.contains("Content-Length: ${ok.body.toByteArray().size}"))
+            assertTrue(ok.headers.contains("Referrer-Policy: no-referrer"))
+            assertFalse(ok.headers.contains("Content-Disposition:"))
             assertTrue(ok.body.contains("设备信息：索尼电视"))
             assertTrue(ok.body.contains("queue_ms=85"))
+            assertTrue(ok.body.contains("video.end &lt;/textarea&gt;&lt;img src=x onerror=&#39;bad()&#39;&gt;"))
+            assertFalse(ok.body.contains("<img src=x"))
             assertTrue(ok.body.contains("&lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt; &amp; stage=ok"))
             assertFalse(ok.body.contains("<script>alert("))
-            assertTrue(ok.body.contains("一键复制全部日志"))
+            assertTrue(ok.body.contains("复制精简日志（${summary.length} 字）"))
+            assertTrue(ok.body.contains("href=\"$route/report.txt\""))
+            assertTrue(ok.body.contains("下载完整日志 (.txt)"))
+            assertTrue(ok.body.contains("<details>"))
+            assertTrue(ok.body.contains("下载受限？查看/复制完整日志"))
+            assertTrue(ok.body.contains(">${LogShareServer.escapeHtml(summary)}</textarea>"))
+            assertTrue(ok.body.contains(">${LogShareServer.escapeHtml(logText)}</textarea>"))
+            assertFalse(ok.body.contains("innerHTML"))
             assertTrue(ok.body.contains("execCommand('copy')"))
             assertTrue(ok.body.contains("ta.blur()"))
             assertFalse(ok.body.contains("async function"))
             assertTrue(ok.body.contains("navigator.clipboard"))
 
-            val head = rawRequest(server.port, "HEAD", "/log/a1b2c3d4")
+            val head = rawRequest(server.port, "HEAD", route)
             assertEquals("HTTP/1.1 200 OK", head.statusLine)
+            assertEquals(ok.headers, head.headers)
             assertEquals("", head.body)
 
             val wrongToken = rawRequest(server.port, "GET", "/log/deadbeef")
@@ -80,17 +103,49 @@ class LogShareServerTest {
     }
 
     @Test
+    fun textAttachmentUsesSnapshotTimeAndExactUtf8BytesOnlyWithMatchingToken() {
+        val full = "完整运行记录\n" + "request.other.custom-route\n".repeat(1200) + "最后一条 HTTP=403 <&>"
+        LogShareServer.start("127.0.0.1", report("精简", full), token).use { server ->
+            val path = "$route/report.txt"
+            val get = rawRequest(server.port, "GET", path)
+            assertEquals("HTTP/1.1 200 OK", get.statusLine)
+            assertEquals(full, get.body)
+            assertTrue(get.headers.contains("Content-Length: ${full.toByteArray().size}\r\n"))
+            assertTrue(get.headers.contains("Content-Type: text/plain; charset=utf-8"))
+            assertTrue(get.headers.contains("Content-Disposition: attachment; filename=\"LiteCast-20261222-090807.txt\""))
+            assertTrue(get.headers.contains("Cache-Control: no-store"))
+            assertTrue(get.headers.contains("X-Content-Type-Options: nosniff"))
+            assertTrue(get.headers.contains("Referrer-Policy: no-referrer"))
+            val head = rawRequest(server.port, "HEAD", path)
+            assertEquals(get.headers, head.headers)
+            assertEquals("", head.body)
+            assertEquals(full, rawRequest(server.port, "GET", "$path?source=scan").body)
+            for (badPath in listOf("/report.txt", "/log/report.txt", "/log/${token.reversed()}/report.txt", "$path/")) {
+                for (method in listOf("GET", "HEAD")) {
+                    val response = rawRequest(server.port, method, badPath)
+                    assertEquals("HTTP/1.1 404 Not Found", response.statusLine)
+                    assertFalse(response.headers.contains("attachment"))
+                    assertEquals(if (method == "GET") "Not Found\n" else "", response.body)
+                }
+            }
+            assertEquals("HTTP/1.1 404 Not Found", rawRequest(server.port, "POST", path).statusLine)
+        }
+    }
+
+    @Test
     fun handlesConcurrentRequestsAndReleasesPortOnClose() {
         val logText = "并发测试日志\n" + (1..40).joinToString("\n") { "line-$it 中文内容" }
-        val server = LogShareServer.start("127.0.0.1", "TestTV", logText)
+        val server = LogShareServer.start("127.0.0.1", report("TestTV", logText))
         val port = server.port
         val pool = Executors.newFixedThreadPool(8)
         try {
-            val tasks = (1..8).map {
+            val tasks = (1..8).map { i ->
                 Callable {
-                    val resp = rawRequest(port, "GET", "/log/${server.token}")
+                    val path = "/log/${server.token}" + if (i % 2 == 0) "/report.txt" else ""
+                    val resp = rawRequest(port, "GET", path)
                     assertEquals("HTTP/1.1 200 OK", resp.statusLine)
                     assertTrue(resp.body.contains("line-40 中文内容"))
+                    if (i % 2 == 0) assertEquals(logText, resp.body)
                 }
             }
             pool.invokeAll(tasks).forEach { it.get() }
@@ -112,6 +167,32 @@ class LogShareServerTest {
         assertTrue("Expected closed server port $port to refuse connections", refused)
         ServerSocket(port).use { rebound ->
             assertEquals(port, rebound.localPort)
+        }
+    }
+
+    @Test
+    fun closingShareCancelsActiveAndQueuedAttachmentRequests() {
+        val server = LogShareServer.start("127.0.0.1", report("简", "完整"), token)
+        val clients = mutableListOf<Socket>()
+        try {
+            // Hold all four workers and queue more requests by omitting the final blank line.
+            repeat(6) {
+                val client = Socket("127.0.0.1", server.port)
+                clients.add(client)
+                client.soTimeout = 1500 // Shorter than the server's own 2500 ms read timeout.
+                client.getOutputStream().write("GET $route/report.txt HTTP/1.1\r\n".toByteArray())
+            }
+            server.close()
+            for (client in clients) {
+                try {
+                    assertEquals(-1, client.getInputStream().read())
+                } catch (_: SocketException) {
+                    // Closing a socket with unread bytes can reset the connection instead of EOF.
+                }
+            }
+        } finally {
+            server.close()
+            clients.forEach { it.close() }
         }
     }
 

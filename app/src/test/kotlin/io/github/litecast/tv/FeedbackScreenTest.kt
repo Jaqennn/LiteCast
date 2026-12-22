@@ -56,7 +56,7 @@ class FeedbackScreenTest {
 
     @Test
     fun emptyRecordsShowPlaceholderAndDeviceDetails() {
-        var shared: String? = null
+        var requested = false
         var backed = false
         compose.setContent {
             LiteCastTheme {
@@ -64,7 +64,7 @@ class FeedbackScreenTest {
                     info = sampleInfo,
                     report = null,
                     liveTrace = "",
-                    onOpenQr = { shared = it },
+                    onOpenQr = { requested = true },
                     onBack = { backed = true },
                 )
             }
@@ -76,14 +76,14 @@ class FeedbackScreenTest {
         compose.onNodeWithText("下一页").assertIsNotEnabled()
 
         compose.onNodeWithText("扫码获取日志").performClick()
-        assertTrue(shared.orEmpty().contains("BRAVIA 4K GB ATV3"))
+        assertTrue(requested)
 
         compose.onNodeWithText("返回").performClick()
         assertTrue(backed)
     }
 
     @Test
-    fun diagnosticReportPaginatesAndSharesFullRecord() {
+    fun diagnosticReportPaginatesAndRequestsFreshSnapshot() {
         val longDetail = (1..30).joinToString("\n") { "stage.$it event detail line" }
         val report = DiagnosticReport(
             id = "abcd1234",
@@ -93,7 +93,7 @@ class FeedbackScreenTest {
             device = "Sony / BRAVIA 4K GB ATV3",
             detail = longDetail,
         )
-        var shared: String? = null
+        var requested = false
         compose.setContent {
             LiteCastTheme {
                 FeedbackContent(
@@ -101,7 +101,7 @@ class FeedbackScreenTest {
                     report = report,
                     liveTrace = "mirror.gate.open",
                     dlnaEvents = listOf("DLNA cover failed HTTP=403 URL=https://music.example/cover.jpg"),
-                    onOpenQr = { shared = it },
+                    onOpenQr = { requested = true },
                     onBack = {},
                 )
             }
@@ -117,11 +117,7 @@ class FeedbackScreenTest {
         compose.onNodeWithText("上一页").assertIsNotEnabled()
 
         compose.onNodeWithText("扫码获取日志").performClick()
-        assertTrue(shared.orEmpty().contains("LC-AIRPLAY-LAST-RUN"))
-        assertTrue(shared.orEmpty().contains("stage.30"))
-        assertTrue(shared.orEmpty().contains("mirror.gate.open"))
-        assertTrue(shared.orEmpty().contains("DLNA cover failed HTTP=403 URL=[URL]"))
-        assertTrue("Media addresses must not reach QR feedback", "music.example" !in shared.orEmpty())
+        assertTrue(requested)
     }
 
     @Test
@@ -143,7 +139,7 @@ class FeedbackScreenTest {
         }
 
         compose.onNodeWithText("扫码获取日志").performClick()
-        compose.onNodeWithText("手机连接同一 Wi-Fi，扫码即可一键复制全部日志").assertIsDisplayed()
+        compose.onNodeWithText("手机连接同一局域网，扫码复制精简日志或下载完整日志").assertIsDisplayed()
         compose.onNodeWithText(expectedUrl).assertIsDisplayed()
 
         compose.onNodeWithText("关闭").performClick()

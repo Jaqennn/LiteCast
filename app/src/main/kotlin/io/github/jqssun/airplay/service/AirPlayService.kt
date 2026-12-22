@@ -71,6 +71,7 @@ import io.github.jqssun.airplay.ui.isTvDevice
 import io.github.litecast.net.LanProxyBypass
 import io.github.jqssun.airplay.viewmodel.DebugInfo
 import io.github.litecast.LiteCast
+import io.github.litecast.diagnostics.DiagnosticProtocol
 import io.github.litecast.diagnostics.Diagnostics
 import io.github.litecast.diagnostics.LanIpSelector
 import io.github.litecast.dlna.AvTransport
@@ -714,6 +715,7 @@ open class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener
         val releaseVideo = _videoPlaySeq.value
         val sender = _senderEpoch.get()
         logAirPlayEvent("mirror.session.end sid=$currentSid reason=$reason")
+        Diagnostics.sessions.end(DiagnosticProtocol.MIRROR, currentSid, reason)
         fun stillReleased() = _activeMirrorSessionId.get() == 0L && _mirrorSessionSeq.get() == currentSid &&
             _announcedPlayId < currentSid &&
             _videoPlaySeq.value == releaseVideo && _senderEpoch.get() == sender && !_audioOnly.value
@@ -1466,6 +1468,7 @@ open class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener
     }
 
     private fun _shutdown() {
+        Diagnostics.sessions.shutdown()
         _stopDlna()
         _unregisterAirPlayNetworkMonitor()
         _activeMdnsServices = emptyList()
@@ -1636,6 +1639,7 @@ open class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener
                     if (_activeMirrorSessionId.get() != 0L) return@Runnable
                     _pendingMirrorAudio = null
                     _clearPreparation()
+                    Diagnostics.sessions.failedAttempt(DiagnosticProtocol.MIRROR, 0L, "screen_setup_timeout")
                     _showAirPlayFailure(R.string.lc_error_video_timeout, "screen_setup_timeout")
                 }
                 Preparation.MIRROR_FRAME -> {
@@ -1645,6 +1649,7 @@ open class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener
                     }
                 }
                 Preparation.HLS, Preparation.QUEUE -> if (id == _playId) {
+                    Diagnostics.sessions.error(DiagnosticProtocol.VIDEO, _videoPlaySeq.value, "timeout_$phase")
                     _endVideoPlayback("AirPlay preparation timed out: $phase")
                     _showAirPlayFailure(R.string.lc_error_video_timeout, "timeout_$phase")
                 }
@@ -1672,6 +1677,7 @@ open class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener
             sid < _announcedPlayId) return
         // Keep the real Activity focus state while the error card is on screen.
         // A new sender can reuse this window without another onResume/focus callback.
+        Diagnostics.sessions.error(DiagnosticProtocol.MIRROR, sid, reason)
         _endMirror(sid, reason)
         if (sid == _mirrorSessionSeq.get()) disconnectClients()
         _showAirPlayFailure(message, reason)
@@ -1687,6 +1693,10 @@ open class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener
 
     private fun _endVideoPlayback(message: String, sync: Boolean = false) {
         if (!_videoPlaybackActive.value && _playId == 0L) return
+        Diagnostics.sessions.end(
+            if (_videoSource.value == VideoSource.DLNA) DiagnosticProtocol.DLNA else DiagnosticProtocol.VIDEO,
+            _videoPlaySeq.value, message,
+        )
         logAirPlayEvent("video.end seq=${_videoPlaySeq.value} playId=$_playId reason=$message")
         _finishNativePlay()
         _clearPreparation()
@@ -1809,6 +1819,7 @@ open class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener
         _stopStandaloneAudio()
         _playId = id
         _videoPlaySeq.value++
+        Diagnostics.sessions.start(DiagnosticProtocol.VIDEO, _videoPlaySeq.value)
         _videoPollSuppressed = true
         return true
     }
@@ -2216,6 +2227,7 @@ open class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener
                 _handledVisualId = runId
                 _clearPreparation()
                 _pendingMirrorAudio = null
+                Diagnostics.sessions.failedAttempt(DiagnosticProtocol.MIRROR, runId, "mirror_start_$reason")
                 _showAirPlayFailure(R.string.lc_error_mirror_start, "mirror_start_$reason")
                 launchVisualSession()
             } else {
@@ -2257,6 +2269,7 @@ open class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener
             _mirrorSessionId.value = runId
             _mirrorSessionActive = true
             _mirrorGateOpened = false
+            Diagnostics.sessions.start(DiagnosticProtocol.MIRROR, runId)
             _trace("mirror.session.start")
             logAirPlayEvent("mirror.session.start sid=$runId reason=setup_110")
             clearPin()
@@ -2275,6 +2288,7 @@ open class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener
 
     private fun _endMirror(sid: Long, reason: String) {
         if (sid == 0L || !_activeMirrorSessionId.compareAndSet(sid, 0L)) return
+        Diagnostics.sessions.end(DiagnosticProtocol.MIRROR, sid, reason)
         _mirrorSessionActive = false
         _mirrorGateOpened = false
         _mirrorForegroundOrigin = false
@@ -2538,6 +2552,7 @@ open class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener
         _videoError.value = null
         _videoLocation.value = null
         _videoPlaySeq.value++
+        Diagnostics.sessions.start(DiagnosticProtocol.DLNA, _videoPlaySeq.value)
         _videoPollSuppressed = true
         _videoPlaybackInfo.value = VideoPlaybackInfo(playing = autoPlay)
         _videoPlaybackAspect.value = 16f / 9f
@@ -2598,6 +2613,7 @@ open class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener
     private fun _onVideoError(error: PlaybackException): Boolean {
         if (_videoPlaybackActive.value && _videoSource.value == VideoSource.AIRPLAY) {
             val status = _httpStatus(error)
+            Diagnostics.sessions.error(DiagnosticProtocol.VIDEO, _videoPlaySeq.value, error.errorCodeName, status)
             val message = when {
                 status in EXPIRED_STATUS -> R.string.lc_error_link_expired
                 error.errorCode in 2000..2999 -> R.string.lc_error_unreachable
@@ -2610,6 +2626,7 @@ open class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener
         }
         if (!_isDlnaActive()) return false
         val status = _httpStatus(error)
+        Diagnostics.sessions.error(DiagnosticProtocol.DLNA, _videoPlaySeq.value, error.errorCodeName, status)
         when {
             status in EXPIRED_STATUS -> _failDlna(getString(R.string.lc_error_link_expired))
             !_dlnaProbed && error.errorCode in PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED..PlaybackException.ERROR_CODE_PARSING_MANIFEST_UNSUPPORTED -> _probeDlna()
@@ -2655,6 +2672,9 @@ open class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener
             if (result != null && result.status() !in 200..299) logDlna("DLNA format probe HTTP=${result.status()}")
             _mainHandler.post {
                 if (!_isDlnaActive() || _videoPlaySeq.value != seq || uri != _dlnaUri) return@post
+                if (result != null && result.status() in 400..599) {
+                    Diagnostics.sessions.error(DiagnosticProtocol.DLNA, seq, "probe", result.status())
+                }
                 val format = result?.format()
                 when {
                     result == null || format == null -> _failDlna(getString(R.string.lc_error_unplayable))

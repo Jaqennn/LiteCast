@@ -4,19 +4,20 @@ package io.github.litecast.diagnostics
 import android.app.ActivityManager
 import android.app.ApplicationExitInfo
 import android.content.Context
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.os.Build
 import android.system.OsConstants
 import android.util.AtomicFile
 import androidx.annotation.RequiresApi
+import io.github.jqssun.airplay.Prefs
+import io.github.jqssun.airplay.get
 import io.github.litecast.DeviceInfo
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import org.json.JSONObject
 import java.io.File
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
 import java.util.UUID
 
 /** Local, bounded crash record. No network upload and no attempt to restart a dying process. */
@@ -24,19 +25,17 @@ object Diagnostics {
     private lateinit var app: Context
     private val current = MutableStateFlow<DiagnosticReport?>(null)
     val reports = current.asStateFlow()
-    private val dlna = MutableStateFlow<List<String>>(emptyList())
+    internal val sessions = DiagnosticSessionTracker()
+    private val dlna = MutableStateFlow<List<DiagnosticEvent>>(emptyList())
     internal val dlnaEvents = dlna.asStateFlow()
-    private val airPlay = MutableStateFlow<List<String>>(emptyList())
+    private val airPlay = MutableStateFlow<List<DiagnosticEvent>>(emptyList())
     internal val airPlayEvents = airPlay.asStateFlow()
-    private val eventTimeFmt = object : ThreadLocal<SimpleDateFormat>() {
-        override fun initialValue() = SimpleDateFormat("HH:mm:ss.SSS", Locale.ROOT)
-    }
+    private var previousTrailId: String? = null
 
     /** Sanitize before retaining events, including the independent artwork logger. */
     internal fun appendDlna(message: String): String {
         val safe = DiagnosticReport.event(message.take(8192))
-        val time = android.text.format.DateFormat.format("HH:mm:ss", System.currentTimeMillis())
-        val line = "$time $safe"
+        val line = DiagnosticEvent(System.currentTimeMillis(), safe)
         dlna.update { events -> events.takeLast(95) + line }
         return safe
     }
@@ -44,8 +43,7 @@ object Diagnostics {
     /** Current-process AirPlay discovery, bind, video codec and player lifecycle events for feedback export. */
     internal fun appendAirPlay(message: String): String {
         val safe = DiagnosticReport.event(message.take(2048))
-        val time = eventTimeFmt.get()!!.format(Date())
-        val line = "$time $safe"
+        val line = DiagnosticEvent(System.currentTimeMillis(), safe)
         airPlay.update { events -> events.takeLast(119) + line }
         return safe
     }
@@ -60,7 +58,7 @@ object Diagnostics {
         airPlayEvents: List<String> = emptyList(),
     ): String = buildList {
         if (airPlayEvents.isNotEmpty()) add("AirPlay 诊断事件 / AirPlay events\n" + airPlayEvents.joinToString("\n", transform = DiagnosticReport::event))
-        if (airPlay.isNotBlank()) add("AirPlay 当前运行阶段 / Current process stages\n" + DiagnosticReport.redact(airPlay.trim()))
+        if (airPlay.isNotBlank()) add("AirPlay 当前运行阶段 / Current process stages\n" + DiagnosticReport.redactLines(airPlay.trim()))
         if (dlnaEvents.isNotEmpty()) add("DLNA 运行日志 / DLNA events\n" + dlnaEvents.joinToString("\n", transform = DiagnosticReport::event))
     }.joinToString("\n\n")
     @Volatile private var stage = "application"
@@ -95,7 +93,7 @@ object Diagnostics {
                     // fresh crash ID/time or invalidate a previous acknowledgement.
                     persist(existing.copy(detail = DiagnosticReport.redact(existing.detail + "\n\n" + detail)))
                 } else if (!trail.trimEnd().endsWith("server.destroy.done")) {
-                    record("LC-AIRPLAY-LAST-RUN", "AirPlay previous process", detail)
+                    previousTrailId = record("LC-AIRPLAY-LAST-RUN", "AirPlay previous process", detail).id
                 }
             }
             trace.delete()
@@ -197,6 +195,75 @@ object Diagnostics {
     fun nativeTracePath(): String = File(app.filesDir, "litecast-airplay-trace.txt").absolutePath
 
     fun nativeTraceText(): String = readNativeTrace(File(nativeTracePath()))
+
+    /** Both QR entry points call this once on a worker, without starting or binding the receiver. */
+    internal fun share(context: Context, lanIp: String): LogShareServer {
+        val info = DeviceInfo.current(context)
+        val config = runCatching {
+            val prefs = context.getSharedPreferences(Prefs.NAME, Context.MODE_PRIVATE)
+            val resolution = when (val value = prefs[Prefs.RESOLUTION]) {
+                Prefs.AUTO -> "自动"
+                Prefs.PORTRAIT -> "竖屏"
+                Prefs.LANDSCAPE -> "横屏"
+                else -> value
+            }
+            val hevc = when (prefs[Prefs.H265]) {
+                Prefs.ON -> "开启"
+                Prefs.OFF -> "关闭"
+                else -> "自动"
+            }
+            "$resolution / ${prefs[Prefs.MAX_FPS]} fps 上限 / H.265 $hevc"
+        }.getOrDefault("未知")
+        val saved = current.value
+        val snapshot = DiagnosticSnapshot(
+            capturedAtMs = System.currentTimeMillis(),
+            device = "${info.brand} ${info.model} · ${info.android} · 轻投 ${info.app}",
+            settings = "镜像设置 $config · ${networkType(context, lanIp)}",
+            airPlay = airPlay.value,
+            dlna = dlna.value,
+            native = nativeTraceText(),
+            sessions = sessions.snapshot(),
+            report = saved,
+            previousExit = if (Build.VERSION.SDK_INT >= 30) previousExit(context) else null,
+            // An acknowledged crash can survive several restarts. Keep it in the attachment,
+            // but stop treating it as the latest failure once recovery has been allowed.
+            reportRelevant = when {
+                saved == null -> false
+                saved.code == "LC-AIRPLAY-LAST-RUN" -> saved.id == previousTrailId
+                saved.recoveryRequired -> preferences.getString("retry_id", null) != saved.id
+                else -> true
+            },
+        )
+        return LogShareServer.start(lanIp, DiagnosticFormatter.export(snapshot))
+    }
+
+    @Suppress("DEPRECATION")
+    private fun networkType(context: Context, lanIp: String): String = runCatching {
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+        val network = cm.allNetworks.firstOrNull { net ->
+            cm.getLinkProperties(net)?.linkAddresses?.any { it.address.hostAddress == lanIp } == true
+        } ?: return@runCatching null
+        val caps = cm.getNetworkCapabilities(network) ?: return@runCatching null
+        when {
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "有线"
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "Wi-Fi"
+            else -> null
+        }
+    }.getOrNull() ?: "局域网"
+
+    @RequiresApi(30)
+    private fun previousExit(context: Context): DiagnosticSnapshot.PreviousExit? = runCatching {
+        val am = context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+        // Look at the most recent exit only. Do not skip over a normal exit to find an older crash.
+        val prior = am.getHistoricalProcessExitReasons(null, 0, 5)
+            .firstOrNull { it.processName == context.packageName }
+        when (prior?.reason) {
+            ApplicationExitInfo.REASON_CRASH -> DiagnosticSnapshot.PreviousExit.CRASH
+            ApplicationExitInfo.REASON_CRASH_NATIVE -> DiagnosticSnapshot.PreviousExit.NATIVE_CRASH
+            ApplicationExitInfo.REASON_ANR -> DiagnosticSnapshot.PreviousExit.ANR
+            else -> null
+        }
+    }.getOrNull()
 
     private fun readNativeTrace(trace: File): String = runCatching {
         java.io.RandomAccessFile(trace, "r").use { input ->

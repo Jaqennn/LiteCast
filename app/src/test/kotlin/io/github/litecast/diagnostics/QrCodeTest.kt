@@ -26,7 +26,12 @@ class QrCodeTest {
 
     @Test
     fun encodesLanUrlsWithValidStructureAndDecodesBackExactly() {
+        val token = LogShareServer.generateToken()
+        assertTrue(token.matches(Regex("[0-9a-f]{32}")))
+        val longestLanUrl = "http://192.168.100.200:65535/log/$token"
+        assertEquals(65, longestLanUrl.toByteArray(Charsets.UTF_8).size)
         val samples = listOf(
+            longestLanUrl to 37,                                     // 65 bytes -> V5 (37x37)
             "http://10.0.0.1:8/a" to 25,                             // 19 bytes -> V2 (25x25)
             "http://192.168.1.20:54321/log/a1b2c3d4" to 29,          // 38 bytes -> V3 (29x29)
             "http://192.168.100.200:65535/log/1234567890abcdef" to 33, // 50 bytes -> V4 (33x33)
