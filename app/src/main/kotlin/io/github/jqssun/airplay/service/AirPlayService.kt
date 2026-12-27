@@ -2161,8 +2161,13 @@ open class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener
     }
 
     override fun onCoverArt(data: ByteArray) {
-        val bmp = BitmapFactory.decodeByteArray(data, 0, data.size) ?: return
+        // LiteCast: senders with car lyrics can resend the same cover with every line. Skip the decode and redraw.
+        val repeated = data.contentEquals(_coverArtBytes)
+        val decoded = if (repeated) null else BitmapFactory.decodeByteArray(data, 0, data.size) ?: return
         _postSender {
+            if (repeated && _trackInfo.value.coverArt != null) return@_postSender
+            // A reset queued before this callback may have cleared the cover it repeats.
+            val bmp = decoded ?: BitmapFactory.decodeByteArray(data, 0, data.size) ?: return@_postSender
             _coverArtBytes = data
             _trackInfo.value = _trackInfo.value.copy(coverArt = bmp)
             _updateMediaMetadata()

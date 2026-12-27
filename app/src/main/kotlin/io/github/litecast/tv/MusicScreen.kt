@@ -34,9 +34,12 @@ import androidx.compose.ui.semantics.ProgressBarRangeInfo
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.progressBarRangeInfo
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -65,7 +68,7 @@ internal fun AirPlayMusic(svc: AirPlayService, onBack: () -> Unit) {
     val duration = svc.durationMs.collectOr(0L)
     val playing = svc.playing.collectOr(true)
     val position by produceState(svc.currentPositionMs(), svc) {
-        while (true) { value = svc.currentPositionMs(); delay(200) }
+        while (true) { value = svc.currentPositionMs(); delay(100) }
     }
     val prefs = LocalContext.current.getSharedPreferences(Prefs.NAME, Context.MODE_PRIVATE)
     val name by remember(prefs) { prefs.observe { this[Prefs.SERVER_NAME] } }.collectAsState(prefs[Prefs.SERVER_NAME])
@@ -93,10 +96,11 @@ internal fun DlnaMusic(svc: AirPlayService, title: String, info: VideoPlaybackIn
     val bytes = embeddedArt?.artworkData
     val artUri = credit(credits?.albumArtUri, embeddedArt?.artworkUri?.toString())
     val artwork = remember { DlnaArtwork(Diagnostics::appendDlna) }
-    val cover by key(snapshot, trackTitle, artUri, bytes) {
-        produceState<Bitmap?>(null) {
-            if (snapshot != null) value = artwork.load(artUri, snapshot.mediaUri, bytes, preferEmbedded = embeddedTrack)
-        }
+    // The title is not a key: it can change with every lyric line while the cover stays the same.
+    // The previous cover stays up while the next one loads, so the page never blinks to the placeholder.
+    val mediaUri = snapshot?.mediaUri
+    val cover by produceState<Bitmap?>(null, mediaUri, artUri, bytes, embeddedTrack) {
+        if (mediaUri != null) value = artwork.load(artUri, mediaUri, bytes, preferEmbedded = embeddedTrack)
     }
     val track = TrackInfo(
         title = trackTitle,
@@ -149,11 +153,7 @@ internal fun MusicContent(
 ) {
     val art = track.coverArt
     val brightness by animateFloatAsState(if (playing) 1f else .9f, tween(120), label = "musicBrightness")
-    val tint by key(art) {
-        produceState(Color.Transparent) {
-            if (art != null) value = withContext(Dispatchers.Default) { coverTint(art) }
-        }
-    }
+    val tint by rememberCoverTint(art)
     val clock by produceState("") {
         while (true) {
             val now = System.currentTimeMillis()
@@ -176,8 +176,8 @@ internal fun MusicContent(
             Spacer(Modifier.width(width * .0155f))
             Text(clock, style = mono)
         }
-        val side = width * if (hasLyrics) .06f else .125f
-        Row(Modifier.fillMaxSize().padding(start = side, end = side, top = height * .14f, bottom = height * .15f),
+        // Without lyrics the credits run to the same right margin as the header and progress bar.
+        Row(Modifier.fillMaxSize().padding(start = width * if (hasLyrics) .06f else .125f, end = width * .06f, top = height * .14f, bottom = height * .15f),
             verticalAlignment = Alignment.CenterVertically) {
             if (hasLyrics) {
                 Column(Modifier.width(width * (.88f * .42f))) {
@@ -189,7 +189,7 @@ internal fun MusicContent(
             } else {
                 Sleeve(art, minOf(width * .306f, height * .59f), brightness)
                 Spacer(Modifier.weight(1f))
-                Box(Modifier.width(width * .332f)) { TrackCredits(track, width, compact = false) }
+                Box(Modifier.width(width * .397f)) { TrackCredits(track, width, compact = false) }
             }
         }
         Column(Modifier.align(Alignment.BottomCenter).fillMaxWidth()
@@ -216,12 +216,40 @@ internal fun MusicContent(
     }
 }
 
+/** Font size as a fraction of the screen width, and the lines allowed at that size. */
+private val titleSteps = listOf(.048f to 2, .040f to 3, .034f to 4, .028f to 5)
+
+/**
+ * Senders with car Bluetooth lyrics (QQ Music and others) put the current lyric in the title field,
+ * so the large title steps down until a long sentence fits instead of being cut after two lines.
+ */
+@Composable
+private fun TrackTitle(title: String, width: Dp, compact: Boolean) {
+    fun style(fraction: Float): TextStyle {
+        val size = (width.value * fraction).sp
+        return Tv.Title.copy(fontSize = size, lineHeight = size * 1.2f, fontWeight = FontWeight.Normal)
+    }
+    if (compact) {
+        Text(title, style = style(.0265f), maxLines = 2, overflow = TextOverflow.Ellipsis)
+        return
+    }
+    val measurer = rememberTextMeasurer()
+    BoxWithConstraints {
+        val available = constraints.maxWidth
+        val (fraction, lines) = remember(title, width, available, measurer) {
+            titleSteps.firstOrNull { (fraction, lines) ->
+                !measurer.measure(title, style(fraction), maxLines = lines,
+                    constraints = Constraints(maxWidth = available)).hasVisualOverflow
+            } ?: titleSteps.last()
+        }
+        Text(title, style = style(fraction), maxLines = lines, overflow = TextOverflow.Ellipsis)
+    }
+}
+
 @Composable
 private fun TrackCredits(track: TrackInfo, width: Dp, compact: Boolean) {
-    val titleSize = (width.value * if (compact) .0265f else .048f).sp
     Column(Modifier.padding(end = if (compact) width * .03f else 0.dp)) {
-        Text(track.title, style = Tv.Title.copy(fontSize = titleSize, lineHeight = titleSize * 1.2f,
-            fontWeight = FontWeight.Normal), maxLines = 2, overflow = TextOverflow.Ellipsis)
+        TrackTitle(track.title, width, compact)
         Spacer(Modifier.height(width * if (compact) .0043f else .011f))
         Text(listOf(track.artist, track.album).filter { it.isNotBlank() }.joinToString(" · "),
             style = Tv.Body.copy(color = Tv.LabelColor, fontSize = (width.value * if (compact) .0142f else .0175f).sp),
@@ -260,6 +288,12 @@ private fun RecordSleeve() {
             drawCircle(Color(0xFF20282F), radius * .035f)
         }
     })
+}
+
+/** Keeps the previous tint until the next is ready. Resetting it in between flashes the whole background. */
+@Composable
+internal fun rememberCoverTint(art: Bitmap?): State<Color> = produceState(Color.Transparent, art) {
+    value = if (art == null) Color.Transparent else withContext(Dispatchers.Default) { coverTint(art) }
 }
 
 /** A 16×16 sample quantized into 512 RGB buckets. No large copy of the session artwork. */
