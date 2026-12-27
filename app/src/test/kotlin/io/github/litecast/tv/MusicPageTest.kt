@@ -34,8 +34,10 @@ class MusicPageTest {
     private val english = "I've been walking down this empty road for so long that I can't remember where I started from"
     private val chinese = "如果有一天我们在陌生的城市街头再次相遇你会不会还记得当年那个夏天的晚风和我说过的话"
 
-    private fun show(title: String, lines: List<LyricLine> = emptyList()) = compose.setContent {
-        LiteCastTheme { MusicContent(TrackInfo(title = title, artist = "歌手"), 0, 200_000, true, "AirPlay", lines = lines) }
+    private fun show(title: String, lines: List<LyricLine> = emptyList(), lyric: Boolean = false) = compose.setContent {
+        LiteCastTheme {
+            MusicContent(TrackInfo(title = title, artist = "歌手"), 0, 200_000, true, "AirPlay", lines = lines, lyricTitle = lyric)
+        }
     }
 
     private fun layout(text: String): TextLayoutResult {
@@ -50,13 +52,39 @@ class MusicPageTest {
         assertFalse((0 until result.lineCount).any(result::isLineEllipsized))
     }
 
-    @Test fun longEnglishLyricSentAsTitleIsNotCut() { show(english); assertComplete(english) }
+    @Test fun longEnglishLyricSentAsTitleIsNotCut() { show(english, lyric = true); assertComplete(english) }
 
-    @Test fun longChineseLyricSentAsTitleIsNotCut() { show(chinese); assertComplete(chinese) }
+    @Test fun longChineseLyricSentAsTitleIsNotCut() { show(chinese, lyric = true); assertComplete(chinese) }
 
     @Test fun shortTitleKeepsTheLargeSize() {
         show("夏夜晚风")
         assertEquals(960 * .048f, layout("夏夜晚风").layoutInput.style.fontSize.value, .01f)
+    }
+
+    @Test fun longOrdinaryTitleStaysAtTwoLargeLines() {
+        show(english)
+        assertEquals(2, layout(english).lineCount)
+        assertEquals(960 * .048f, layout(english).layoutInput.style.fontSize.value, .01f)
+    }
+
+    @Test fun cuesChangeWhenDueAndFollowASeek() {
+        val lines = listOf(LyricLine(1_000, "a"), LyricLine(5_370, "b"), LyricLine(9_000, "c"))
+        compose.mainClock.autoAdvance = false
+        var offset = 1_000L
+        var anchor by mutableStateOf(0)
+        var active = -2
+        compose.setContent {
+            active = rememberActiveLyric(lines, true, LyricClock(anchor) { compose.mainClock.currentTime + offset })
+        }
+        fun at(position: Long) { compose.mainClock.advanceTimeBy(position - offset - compose.mainClock.currentTime) }
+        at(5_300)
+        assertEquals(0, active)
+        at(5_450)
+        assertEquals(1, active)
+        compose.runOnUiThread { offset -= 4_000; anchor++ }
+        compose.waitForIdle()
+        compose.mainClock.advanceTimeBy(64)
+        assertEquals(0, active)
     }
 
     @Test fun changingTheCoverNeverDropsTheBackgroundTint() {

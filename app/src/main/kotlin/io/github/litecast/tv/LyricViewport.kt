@@ -29,15 +29,13 @@ import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.sp
 import io.github.litecast.lyrics.LyricLine
-import io.github.litecast.lyrics.activeLyric
 import kotlin.math.abs
 
 /** Share of the viewport faded out at the top, and again at the bottom. */
 private const val FADE = .21f
 
 @Composable
-internal fun LyricViewport(lines: List<LyricLine>, position: Long, brightness: Float, screenWidth: Dp, modifier: Modifier) {
-    val active = activeLyric(lines, position)
+internal fun LyricViewport(lines: List<LyricLine>, active: Int, brightness: Float, screenWidth: Dp, modifier: Modifier) {
     BoxWithConstraints(modifier.graphicsLayer {
         alpha = brightness
         compositingStrategy = CompositingStrategy.Offscreen
