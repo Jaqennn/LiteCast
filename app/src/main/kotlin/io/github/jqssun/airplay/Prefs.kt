@@ -86,6 +86,8 @@ object Prefs {
     val LOW_LATENCY = bool("low_latency", false)
     val OPERATING_RATE = tri("operating_rate", restart = true)
     val SCHEDULED_OUTPUT_BUFFER_RELEASE = bool("scheduled_output_buffer_release", false, restart = true)
+    /** LiteCast: play AirPlay music at the sender's presentation time, in step with its lyrics */
+    val SYNC_MUSIC = bool("sync_music", false)
     val AUDIO_AUTO_BUFFER = bool("audio_auto_buffer", true)
     // fixed cushion ms, used only when AUDIO_AUTO_BUFFER is off
     val AUDIO_CUSHION_MS = int("audio_cushion_ms", 40, 1..1000)

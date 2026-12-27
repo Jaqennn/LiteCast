@@ -13,6 +13,7 @@ data class AudioConfig(
     val realtimePriority: Boolean = true,
     val lowLatency: Boolean = true,
     val benchmarkLog: Boolean = false,
+    val syncMusic: Boolean = false,   // play music when the sender asks, not on arrival
 )
 
 // Android 5.x NDK MediaCodec can return a wrapper with a null internal codec.

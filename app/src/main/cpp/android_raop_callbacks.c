@@ -192,7 +192,7 @@ static void _audio_process(void *cls, raop_ntp_t *ntp, audio_decode_struct *data
         if (env) (*env)->CallVoidMethod(env, ctx->callback_obj, ctx->on_audio_data_started, (jlong)id);
     }
     audio_engine_decode(ctx->audio_engine, data->data, data->data_len,
-                        (int)data->ct, (int64_t)data->ntp_time_local);
+                        (int)data->ct, (int64_t)data->ntp_time_local, data->rtp_time);
 }
 
 static void _video_process(void *cls, raop_ntp_t *ntp, video_decode_struct *data, uint64_t run_id) {
@@ -386,6 +386,9 @@ static void _audio_set_progress(void *cls, uint32_t *start, uint32_t *curr, uint
     android_callback_ctx_t *ctx = (android_callback_ctx_t *)cls;
     JNIEnv *env = _get_env(ctx);
     if (!env || !start || !curr || !end) return;
+    char stage[96];
+    snprintf(stage, sizeof(stage), "audio.progress start=%u curr=%u end=%u", *start, *curr, *end);
+    litecast_trace(stage);
     (*env)->CallVoidMethod(env, ctx->callback_obj, ctx->on_progress,
                            (jlong)*start, (jlong)*curr, (jlong)*end);
 }

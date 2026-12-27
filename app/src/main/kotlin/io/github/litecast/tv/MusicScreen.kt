@@ -65,21 +65,29 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import java.util.Locale
+import kotlin.math.abs
 
 @Composable
 internal fun AirPlayMusic(svc: AirPlayService, onBack: () -> Unit) {
     val track = svc.trackInfo.collectOr(TrackInfo())
     val duration = svc.durationMs.collectOr(0L)
     val playing = svc.playing.collectOr(true)
-    val anchor = svc.positionMs.collectOr(0L)
     val position by produceState(svc.currentPositionMs(), svc) {
         while (true) { value = svc.currentPositionMs(); delay(200) }
+    }
+    // Lyrics follow the sound of the TV, which can be ahead of the phone.
+    val heard by produceState(HeardAt(svc.currentPositionMs(), SystemClock.elapsedRealtime()), svc) {
+        while (true) {
+            val at = withContext(Dispatchers.Default) { svc.heardPositionMs() }
+            value = value.follow(at, SystemClock.elapsedRealtime())
+            delay(200)
+        }
     }
     val prefs = LocalContext.current.getSharedPreferences(Prefs.NAME, Context.MODE_PRIVATE)
     val name by remember(prefs) { prefs.observe { this[Prefs.SERVER_NAME] } }.collectAsState(prefs[Prefs.SERVER_NAME])
     BackHandler(onBack = onBack)
     MusicWithLyrics(track, position, duration, playing, stringResource(R.string.lc_player_music, name), false, onBack,
-        clock = LyricClock(anchor, svc::currentPositionMs))
+        clock = LyricClock(heard) { heard.at(SystemClock.elapsedRealtime()) })
 }
 
 @Composable
@@ -142,8 +150,11 @@ private fun MusicWithLyrics(track: TrackInfo, position: Long, duration: Long, pl
         val repository = LyricsRepository.get(context)
         LyricsController(scope, enabled) { query -> repository.lookup(query, simplify, enabled) }
     }
-    val query = remember(song.title, song.artist, song.album, duration, creditsReady) {
-        if (creditsReady) TrackQuery.from(song.title, song.artist, song.album, duration) else null
+    // Metadata and progress reports round the length differently; that is still the same song.
+    val length = remember(song.title, song.artist) { longArrayOf(duration) }
+    if (abs(length[0] - duration) > 3_000L) length[0] = duration
+    val query = remember(song.title, song.artist, song.album, length[0], creditsReady) {
+        if (creditsReady) TrackQuery.from(song.title, song.artist, song.album, length[0]) else null
     }
     DisposableEffect(controller, query) {
         val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, changed ->
@@ -161,6 +172,13 @@ private fun MusicWithLyrics(track: TrackInfo, position: Long, duration: Long, pl
     // Full lyrics replace the sender's single line; without them that line is all there is.
     MusicContent(if (lines.isEmpty()) track else song, position, duration, playing, source, dlna, lines, onBack,
         clock, lyricTitle = car != null && lines.isEmpty())
+}
+
+/** A position and when it was measured. It then just runs on; only a real jump, such as a seek, replaces it. */
+internal data class HeardAt(val positionMs: Long, val sinceMs: Long) {
+    fun at(nowMs: Long) = positionMs + nowMs - sinceMs
+    fun follow(positionMs: Long, nowMs: Long) =
+        if (abs(at(nowMs) - positionMs) <= 250L) this else HeardAt(positionMs, nowMs)
 }
 
 /** Reads the playback position now. [anchor] changes whenever the position is corrected, e.g. by a seek. */

@@ -57,10 +57,12 @@ object NativeBridge {
     external fun nativeServerAudioConfigure(handle: Long, cushionMs: Int, percentilePct: Int,
                                             oboeBufferFrames: Int, forceSwAlac: Boolean,
                                             forceSwAac: Boolean, realtimePriority: Boolean,
-                                            lowLatency: Boolean, benchmarkLog: Boolean): Boolean
+                                            lowLatency: Boolean, benchmarkLog: Boolean,
+                                            syncMusic: Boolean): Boolean
     external fun nativeServerAudioStart(handle: Long): Boolean
     external fun nativeServerAudioStop(handle: Long)
     external fun nativeServerAudioSetClientGain(handle: Long, gain: Float)
+    external fun nativeServerAudioHeardRtp(handle: Long): Long
     external fun nativeServerAudioFormat(handle: Long, ct: Int, spf: Int)
     // fills direct buffer with packed debug snapshot; false if audio isn't running
     external fun nativeServerAudioDebug(handle: Long, buf: java.nio.ByteBuffer): Boolean

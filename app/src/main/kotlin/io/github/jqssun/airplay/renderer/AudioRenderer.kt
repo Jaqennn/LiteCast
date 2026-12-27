@@ -47,6 +47,10 @@ class AudioRenderer {
         if (serverHandle != 0L) NativeBridge.nativeServerAudioSetClientGain(serverHandle, gain)
     }
 
+    /** RTP time of the music being heard now, or -1. */
+    @Synchronized
+    fun heardRtp(): Long = if (serverHandle == 0L) -1L else NativeBridge.nativeServerAudioHeardRtp(serverHandle)
+
     @Synchronized
     fun updateConfig(newConfig: AudioConfig) {
         config = newConfig
@@ -59,7 +63,7 @@ class AudioRenderer {
         NativeBridge.nativeServerAudioConfigure(
             serverHandle, config.cushionMs, config.percentilePct, config.oboeBufferFrames,
             config.forceSwAlac, config.forceSwAac, config.realtimePriority, config.lowLatency,
-            config.benchmarkLog)
+            config.benchmarkLog, config.syncMusic)
     }
 
     private val debugBuf = java.nio.ByteBuffer.allocateDirect(DEBUG_BUF_BYTES)

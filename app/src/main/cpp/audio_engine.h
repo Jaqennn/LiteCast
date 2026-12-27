@@ -25,7 +25,7 @@ void audio_engine_set_default_stream_values(int sampleRate, int framesPerBurst);
 /* change engine config; any thread */
 bool audio_engine_configure(AudioEngine *engine, int cushionMs, int percentilePct,
                             int oboeBufferFrames, bool forceSwAlac, bool forceSwAac,
-                            bool realtimePriority, bool lowLatency, bool benchmarkLog);
+                            bool realtimePriority, bool lowLatency, bool benchmarkLog, bool syncMusic);
 
 /* sender volume as linear output gain, 1 = unity */
 void audio_engine_set_client_gain(AudioEngine *engine, float gain);
@@ -49,7 +49,10 @@ bool audio_engine_get_debug(AudioEngine *engine, void *dst, size_t dstLen);
 void audio_engine_destroy(AudioEngine *engine);
 
 /* decode + play one encoded airplay packet; not concurrent with audio_engine_destroy */
-void audio_engine_decode(AudioEngine *engine, const uint8_t *data, int len, int ct, int64_t pts_ns);
+void audio_engine_decode(AudioEngine *engine, const uint8_t *data, int len, int ct, int64_t pts_ns, uint32_t rtp);
+
+/* RTP time of the music being heard now, -1 if unknown */
+int64_t audio_engine_heard_rtp(AudioEngine *engine);
 
 #ifdef __cplusplus
 }

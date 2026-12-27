@@ -67,6 +67,13 @@ class MusicPageTest {
         assertEquals(960 * .048f, layout(english).layoutInput.style.fontSize.value, .01f)
     }
 
+    @Test fun lyricClockIgnoresSmallDifferencesButFollowsASeek() {
+        val heard = HeardAt(10_000, 500)
+        assertTrue(heard === heard.follow(10_150, 700))
+        assertTrue(heard === heard.follow(10_260, 700))
+        assertEquals(HeardAt(60_000, 700), heard.follow(60_000, 700))
+    }
+
     @Test fun cuesChangeWhenDueAndFollowASeek() {
         val lines = listOf(LyricLine(1_000, "a"), LyricLine(5_370, "b"), LyricLine(9_000, "c"))
         compose.mainClock.autoAdvance = false

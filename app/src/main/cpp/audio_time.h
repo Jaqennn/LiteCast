@@ -12,4 +12,11 @@ static inline int64_t monoNs() {
     return (int64_t)ts.tv_sec * NS_PER_SEC + ts.tv_nsec;
 }
 
+// clock of the sender's presentation stamps after UxPlay converts them to local time
+static inline int64_t wallNs() {
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    return (int64_t)ts.tv_sec * NS_PER_SEC + ts.tv_nsec;
+}
+
 #endif  // AUDIO_TIME_H

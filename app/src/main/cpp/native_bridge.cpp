@@ -493,12 +493,12 @@ JNIEXPORT jboolean JNICALL
 Java_io_github_jqssun_airplay_bridge_NativeBridge_nativeServerAudioConfigure(
         JNIEnv *env, jobject thiz, jlong handle, jint cushionMs, jint percentilePct,
         jint oboeBufferFrames, jboolean forceSwAlac, jboolean forceSwAac, jboolean realtimePriority,
-        jboolean lowLatency, jboolean benchmarkLog) {
+        jboolean lowLatency, jboolean benchmarkLog, jboolean syncMusic) {
     server_ctx_t *ctx = (server_ctx_t *)(intptr_t)handle;
     if (!ctx || !ctx->cb_ctx.audio_engine) return JNI_FALSE;
     return audio_engine_configure(ctx->cb_ctx.audio_engine, cushionMs, percentilePct,
                                   oboeBufferFrames, forceSwAlac, forceSwAac, realtimePriority,
-                                  lowLatency, benchmarkLog) ? JNI_TRUE : JNI_FALSE;
+                                  lowLatency, benchmarkLog, syncMusic) ? JNI_TRUE : JNI_FALSE;
 }
 
 extern "C"
@@ -507,6 +507,14 @@ Java_io_github_jqssun_airplay_bridge_NativeBridge_nativeServerAudioSetClientGain
         JNIEnv *env, jobject thiz, jlong handle, jfloat gain) {
     server_ctx_t *ctx = (server_ctx_t *)(intptr_t)handle;
     if (ctx && ctx->cb_ctx.audio_engine) audio_engine_set_client_gain(ctx->cb_ctx.audio_engine, gain);
+}
+
+extern "C"
+JNIEXPORT jlong JNICALL
+Java_io_github_jqssun_airplay_bridge_NativeBridge_nativeServerAudioHeardRtp(
+        JNIEnv *env, jobject thiz, jlong handle) {
+    server_ctx_t *ctx = (server_ctx_t *)(intptr_t)handle;
+    return ctx && ctx->cb_ctx.audio_engine ? audio_engine_heard_rtp(ctx->cb_ctx.audio_engine) : -1;
 }
 
 extern "C"

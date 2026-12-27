@@ -399,6 +399,22 @@ open class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener
         return (_progressBaseMs + elapsed).coerceIn(0, _durationMs.value)
     }
 
+    @Volatile private var _progressStart = -1L
+    @Volatile private var _lastHeardMs = -1L
+
+    /** Position in the track of the sound now coming from the TV, which can be ahead of the phone. */
+    fun heardPositionMs(): Long {
+        if (!_playing.value) return if (_lastHeardMs >= 0) _lastHeardMs else currentPositionMs()
+        val heard = heardMs(audioRenderer.heardRtp(), _progressStart, _durationMs.value) ?: return currentPositionMs()
+        _lastHeardMs = heard
+        return heard
+    }
+
+    private fun _forgetHeard() {
+        _progressStart = -1L
+        _lastHeardMs = -1L
+    }
+
     var dacpController: DacpController? = null
         private set
     lateinit var dacpPlayer: DacpPlayer
@@ -1529,6 +1545,7 @@ open class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener
         _coverArtBytes = null
         _trackInfo.value = TrackInfo()
         _positionMs.value = 0
+        _forgetHeard()
         _durationMs.value = 0
         _serverState.value = ServerState.STOPPED
         _connectionCount.value = 0
@@ -2121,6 +2138,7 @@ open class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener
             _coverArtBytes = null
             _trackInfo.value = TrackInfo()
             _positionMs.value = 0
+            _forgetHeard()
             _durationMs.value = 0
             dacpController?.reset()
             _clientVol = null
@@ -2185,6 +2203,7 @@ open class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener
             _positionMs.value = posMs
             _durationMs.value = durMs
             _identifyAudioTrack()
+            _progressStart = start
             _progressBaseMs = posMs
             _progressBaseTime = SystemClock.elapsedRealtime()
             _playing.value = true
@@ -2324,6 +2343,7 @@ open class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener
             _coverArtBytes = null
             _trackInfo.value = TrackInfo()
             _positionMs.value = 0
+            _forgetHeard()
             _durationMs.value = 0
             _updateMediaNotification()
             log("Mirror mode")

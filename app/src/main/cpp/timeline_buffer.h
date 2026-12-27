@@ -10,6 +10,7 @@
 #include <string>
 
 #include "audio_time.h"
+#include "sync_schedule.h"
 
 /*
  * lock-free SPSC ring of int16 samples (interleaved frames); positions are
@@ -40,6 +41,7 @@ public:
 
     // Flush is requested by the producer; only the consumer moves the read head.
     uint64_t writePosition() const { return mWrite.load(std::memory_order_acquire); }
+    uint64_t readPosition() const { return mRead.load(std::memory_order_relaxed); }  // consumer
     void discardThrough(uint64_t boundary) {
         const uint64_t r = mRead.load(std::memory_order_relaxed);
         if (boundary > r) mRead.store(boundary, std::memory_order_release);
@@ -127,7 +129,8 @@ public:
         const int64_t marginNs = std::max(durNs, mOutputBufferNs.load(std::memory_order_relaxed));
         const int64_t targetNs = (int64_t)(b + 1) * BUCKET_NS + marginNs;
         size_t samples = (size_t)(targetNs * mSampleRate / NS_PER_SEC) * mChannels;
-        if (samples < mFloor) samples = mFloor;
+        const size_t floor = std::max(mFloor, mMinimum);
+        if (samples < floor) samples = floor;
         if (samples > mCeil) samples = mCeil;
         mTuned.store(samples, std::memory_order_relaxed);
     }
@@ -138,7 +141,13 @@ public:
     void reset() {
         mHaveBase = false;
         std::fill(std::begin(mHist), std::end(mHist), 0);
-        mTuned.store(mFloor, std::memory_order_relaxed);
+        mTuned.store(std::max(mFloor, mMinimum), std::memory_order_relaxed);
+    }
+
+    // least the tuner may settle on; a cushion fixed by the user is left alone. Producer-thread only.
+    void setMinimumMs(int ms) {
+        mMinimum = mAdaptive ? msToSamples(mSampleRate, mChannels, ms) : 0;
+        mTuned.store(std::max(mFloor, mMinimum), std::memory_order_relaxed);
     }
 
     // latest tuned cushion in samples; any thread
@@ -147,6 +156,8 @@ public:
     void noteOutputBufferFrames(int frames) {
         mOutputBufferNs.store((int64_t)frames * NS_PER_SEC / mSampleRate, std::memory_order_relaxed);
     }
+
+    int64_t outputBufferNs() const { return mOutputBufferNs.load(std::memory_order_relaxed); }
 
     // largest cushion tuner can reach, in samples
     size_t ceil() const { return mCeil; }
@@ -174,6 +185,7 @@ private:
     std::atomic<size_t> mTuned;
     std::atomic<int64_t> mOutputBufferNs{0};  // output->producer: oboe output buffer duration
     int64_t mHist[NBUCKETS] = {};
+    size_t mMinimum = 0;
     int64_t mBaseNs = 0;
     bool mHaveBase = false;
 };
@@ -225,13 +237,38 @@ public:
           // ring can't be reallocated mid-stream: size for worst-case backlog, i.e. cap
           // of largest reachable cushion + one throttle window of overshoot (trims are
           // throttled), 2x slack
-          mRing(2 * capOf(mTracker.ceil()) + (size_t)sampleRate * TRIM_THROTTLE_MS / 1000 * channels) {}
+          // synchronized music queues the sender's whole lead, whatever the cushion is
+          mRing(std::max(2 * capOf(mTracker.ceil()) + (size_t)sampleRate * TRIM_THROTTLE_MS / 1000 * channels,
+                         (size_t)sampleRate * SYNC_RING_MS / 1000 * channels)),
+          mSchedule(sampleRate, channels) {}
+
+    // Play at the sender's presentation time instead of as soon as possible.
+    // Producer-side, only right after requestFlush().
+    void setSynchronized(bool on) { mSynchronized.store(on, std::memory_order_release); }
+
+    // Producer-side, only right after requestFlush().
+    void setMinimumCushionMs(int ms) { mTracker.setMinimumMs(ms); }
+
+    // frames written but not heard yet; any thread
+    int64_t unheardFrames() const {
+        return (int64_t)(mRing.available() / mChannels) + mTracker.outputBufferNs() * mSampleRate / NS_PER_SEC;
+    }
+
+    struct SyncDebug { int leadMs; unsigned segments, skips, holds; };
+    SyncDebug syncDebug() const {
+        return {(int)(mSchedule.settledLeadNs() / 1'000'000), mSchedule.segments(),
+                mSyncSkips.load(std::memory_order_relaxed), mSyncHolds.load(std::memory_order_relaxed)};
+    }
 
     void noteOutputBufferFrames(int frames) { mTracker.noteOutputBufferFrames(frames); }
 
     // producer: push samples
     void write(const int16_t *pcm, size_t samples, int64_t ptsNs) {
         if (samples == 0) return;
+        if (mSynchronized.load(std::memory_order_relaxed)) {
+            writeSynchronized(pcm, samples, ptsNs);
+            return;
+        }
         // pts 0 = sender clock not NTP synced yet
         if (ptsNs == 0) {
             mRing.write(pcm, samples);
@@ -287,6 +324,7 @@ public:
     void requestFlush() {
         mFlushThrough.store(mRing.writePosition(), std::memory_order_release);
         mExpectedPtsNs = 0;
+        mSchedule.restart();
         mTracker.reset();
         mUnderran.store(false, std::memory_order_relaxed);
     }
@@ -301,6 +339,11 @@ public:
             mPrimeSilenceFrames = 0;
             mAboveCapSinceNs = 0;
             mLastTrimBlockNs = 0;
+            mHolding = true;
+        }
+        if (mSynchronized.load(std::memory_order_acquire)) {
+            readSynchronized(out, frames);
+            return;
         }
         const size_t need = (size_t)frames * mChannels;
         const size_t tuned = mTracker.target();
@@ -428,6 +471,98 @@ public:
     }
 
 private:
+    void writeSynchronized(const int16_t *pcm, size_t samples, int64_t ptsNs) {
+        const int64_t durNs = (int64_t)samples * NS_PER_SEC / mChannels / mSampleRate;
+        if (ptsNs != 0 && mExpectedPtsNs != 0) {
+            // lost packets: keep their place, so what follows stays on time
+            const int64_t gapNs = ptsNs - mExpectedPtsNs;
+            if (gapNs > SLACK_NS && gapNs <= MAX_SILENCE_GAP_NS) {
+                writeSilenceFrames((size_t)(gapNs * mSampleRate / NS_PER_SEC));
+                mMetrics.countSilence();
+            }
+        }
+        mSchedule.place(mRing.writePosition(), monoNs(), ptsNs != 0, ptsNs - wallNs());
+        mRing.write(pcm, samples);
+        mExpectedPtsNs = ptsNs == 0 ? 0 : ptsNs + durNs;
+    }
+
+    void readSynchronized(int16_t *out, int32_t frames) {
+        // out[0] is heard once everything already in the output buffer has played
+        const int64_t startNs = monoNs() + mTracker.outputBufferNs();
+        int32_t done = 0;
+        while (done < frames) {
+            int16_t *dst = out + (size_t)done * mChannels;
+            const int32_t left = frames - done;
+            const uint64_t pos = mRing.readPosition();
+            int64_t base = 0;
+            uint64_t end = 0;
+            bool changed = false;
+            const bool scheduled = mSchedule.advance(pos, base, end, changed);
+            const size_t queued = scheduled
+                    ? (size_t)std::min<uint64_t>(mRing.available(), end - pos) / mChannels : 0;
+            if (queued == 0) {
+                memset(dst, 0, (size_t)left * mChannels * sizeof(int16_t));
+                if (!mHolding) mMetrics.countUnderrun();
+                mHolding = true;
+                return;
+            }
+            const int64_t lateNs = startNs + (int64_t)done * NS_PER_SEC / mSampleRate
+                    - (base + mSchedule.timeOf(pos));
+            const int64_t lateFrames = lateNs * mSampleRate / NS_PER_SEC;
+            if (changed || lateNs > SYNC_LIMIT_NS || lateNs < -SYNC_LIMIT_NS) {
+                if (!mHolding && lateFrames < 0) mSyncHolds.fetch_add(1, std::memory_order_relaxed);
+                mHolding = true;
+            }
+            if (mHolding) {
+                if (lateFrames < 0) {  // not due yet
+                    const int32_t n = (int32_t)std::min<int64_t>(left, -lateFrames);
+                    memset(dst, 0, (size_t)n * mChannels * sizeof(int16_t));
+                    done += n;
+                    continue;
+                }
+                if (lateFrames > 0) {  // its time has passed: rejoin the sender
+                    mRing.skip((size_t)std::min<int64_t>((int64_t)queued, lateFrames) * mChannels);
+                    if (lateNs > SLACK_NS) mSyncSkips.fetch_add(1, std::memory_order_relaxed);
+                    continue;
+                }
+                mHolding = false;
+                mFadeFrames = 0;
+            }
+            // Small clock drift: slip one frame per callback until back on time.
+            if (lateNs > SLACK_NS || lateNs < -SLACK_NS) mSlipping = true;
+            else if (lateNs < SLIP_DONE_NS && lateNs > -SLIP_DONE_NS) mSlipping = false;
+            if (mSlipping && done == 0 && queued > 1) {
+                if (lateNs > 0) {
+                    mRing.skip(mChannels);
+                    // re-read the queue length and position
+                    const size_t n = std::min<size_t>(left, queued - 1);
+                    mRing.read(dst, n * mChannels);
+                    fadeIn(dst, n);
+                    done += (int32_t)n;
+                    continue;
+                }
+                mRing.read(dst, mChannels);
+                fadeIn(dst, 1);
+                if (left > 1) memcpy(dst + mChannels, dst, mChannels * sizeof(int16_t));
+                done += left > 1 ? 2 : 1;
+                continue;
+            }
+            const size_t n = std::min<size_t>(left, queued);
+            mRing.read(dst, n * mChannels);
+            fadeIn(dst, n);
+            done += (int32_t)n;
+        }
+    }
+
+    // ~3 ms ramp after silence or a skip, so resuming does not click
+    void fadeIn(int16_t *pcm, size_t frames) {
+        const int total = mSampleRate * TRIM_XFADE_MS / 1000;
+        for (size_t f = 0; f < frames && mFadeFrames < total; ++f, ++mFadeFrames)
+            for (int c = 0; c < mChannels; ++c) {
+                int16_t &s = pcm[f * mChannels + c];
+                s = (int16_t)((int32_t)s * mFadeFrames / total);
+            }
+    }
 
     // latency ceiling for cushion: 2x, but never below TRIM_FLOOR_MS so tiny cushion
     // still gets slack before a trim (trim costs a glitch)
@@ -450,6 +585,9 @@ private:
         }
     }
 
+    static constexpr int SYNC_RING_MS = 5000;
+    static constexpr int64_t SYNC_LIMIT_NS = 130'000'000LL;   // further off than this: hold or skip at once
+    static constexpr int64_t SLIP_DONE_NS = 2'000'000LL;
     static constexpr int64_t SLACK_NS = 10'000'000LL;         // ignore <10ms gaps (NTP shift, rounding)
     static constexpr int64_t MAX_SILENCE_GAP_NS = 120'000'000LL; // >120ms positive gap = pause/discontinuity, no silence backfill
     static constexpr int64_t MAX_GAP_NS = 750'000'000LL;      // <-750ms negative jump = clock resync, re-anchor
@@ -468,6 +606,13 @@ private:
     const int mChannels;
     DelayTracker mTracker;               // owns cushion policy; read live each read()
     SpscRing mRing;
+    SyncSchedule mSchedule;
+    std::atomic<bool> mSynchronized{false};
+    std::atomic<uint32_t> mSyncSkips{0};
+    std::atomic<uint32_t> mSyncHolds{0};
+    bool mHolding = true;                // consumer-only: silent until the next sample is due
+    bool mSlipping = false;              // consumer-only
+    int mFadeFrames = 0;                 // consumer-only
     std::atomic<uint64_t> mFlushThrough{0};
     uint64_t mAppliedFlush = 0; // consumer-only
     TimelineMetrics mMetrics;

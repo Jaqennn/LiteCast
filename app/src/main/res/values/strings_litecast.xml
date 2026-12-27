@@ -118,7 +118,9 @@
     <string name="lc_network_lan">LAN connected</string>
     <string name="lc_network_unavailable">Network disconnected</string>
     <string name="lc_setting_online_lyrics">Match lyrics online</string>
-    <string name="lc_setting_online_lyrics_desc">Look up public lyrics by song title. Only track information is sent.</string>
+    <string name="lc_setting_online_lyrics_desc">Look up public lyrics by song title. Only track information is sent. Can\'t be on together with Match phone lyrics</string>
+    <string name="lc_setting_sync_music">Match phone lyrics with sound delayed</string>
+    <string name="lc_setting_sync_music_desc">Delays sound about 2 seconds to match the phone\'s lyrics; pausing, skipping and seeking are also about 2 seconds slower. Can\'t be on together with Match lyrics online</string>
     <string name="lc_music_dlna">DLNA audio</string>
     <string name="lc_music_playing">Playing</string>
     <string name="lc_music_paused">Paused</string>

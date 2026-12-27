@@ -547,6 +547,7 @@ internal data class SettingsUi(
     val version: String,
     val popupPermissionRequired: Boolean = true,
     val onlineLyrics: Boolean = true,
+    val syncMusic: Boolean = false,
     val name: String = LiteCast.DEFAULT_NAME,
     val ip: String = "",
     val networkType: Int? = null,
@@ -562,6 +563,7 @@ internal fun SettingsScreen(svc: AirPlayService?, onFeedback: () -> Unit, onBack
     val name by remember { prefs.observe { this[Prefs.SERVER_NAME] } }.collectAsState(prefs[Prefs.SERVER_NAME])
     val lyrics by remember { prefs.observe { getBoolean(ONLINE_LYRICS_PREF, true) } }
         .collectAsState(prefs.getBoolean(ONLINE_LYRICS_PREF, true))
+    val syncMusic by remember { prefs.observe { this[Prefs.SYNC_MUSIC] } }.collectAsState(prefs[Prefs.SYNC_MUSIC])
     val serverState = svc?.serverState.collectOr(AirPlayService.ServerState.STOPPED)
     val dlnaState = svc?.dlnaStatus.collectOr(DlnaRenderer.Status.STOPPED)
     val boot by remember { prefs.observe { this[Prefs.BOOT_AUTO_START] } }.collectAsState(prefs[Prefs.BOOT_AUTO_START])
@@ -578,7 +580,7 @@ internal fun SettingsScreen(svc: AirPlayService?, onFeedback: () -> Unit, onBack
     SettingsContent(
         ui = SettingsUi(
             receiverOn = running,
-            onlineLyrics = lyrics, name = name, ip = network.ip, networkType = network.type,
+            onlineLyrics = lyrics, syncMusic = syncMusic, name = name, ip = network.ip, networkType = network.type,
             dlna = dlna,
             boot = boot,
             canPopUp = canPopUp,
@@ -591,7 +593,8 @@ internal fun SettingsScreen(svc: AirPlayService?, onFeedback: () -> Unit, onBack
         onToggleReceiver = { if (running) svc?.stopServer() else svc?.startServer() },
         onToggleDlna = { svc?.setDlnaEnabled(!dlna) ?: prefs.edit { putBoolean(LiteCast.PREF_DLNA_ENABLED, !dlna) } },
         onBack = onBack,
-        onToggleLyrics = { prefs.edit { putBoolean(ONLINE_LYRICS_PREF, !lyrics) } },
+        onToggleLyrics = { prefs.setOnlineLyrics(!lyrics) },
+        onToggleSyncMusic = { prefs.setDelaySound(!syncMusic) },
         onToggleBoot = { prefs.edit { putBoolean(Prefs.BOOT_AUTO_START.key, !boot) } },
         onCycleKeepAlive = { Prefs.KEEP_ALIVE_MINUTES.write(prefs, KeepAliveJobService.nextChoice(keepAlive)) },
         onPopUp = { openOverlaySettings(context) },
@@ -624,6 +627,7 @@ internal fun SettingsContent(
     onAbout: () -> Unit,
     onFeedback: () -> Unit = {},
     onToggleLyrics: () -> Unit = {},
+    onToggleSyncMusic: () -> Unit = {},
     onBack: () -> Unit = {},
     onCycleKeepAlive: () -> Unit = {},
 ) {
@@ -656,6 +660,9 @@ internal fun SettingsContent(
                         role = Role.Switch
                         toggleableState = ToggleableState(ui.onlineLyrics)
                     }, onClick = onToggleLyrics)
+                SettingRow(stringResource(R.string.lc_setting_sync_music),
+                    stringResource(R.string.lc_setting_sync_music_desc),
+                    flag(ui.syncMusic), ui.syncMusic, onClick = onToggleSyncMusic)
                 SettingRow(stringResource(R.string.lc_setting_boot), stringResource(R.string.lc_setting_boot_desc), flag(ui.boot), ui.boot, onClick = onToggleBoot)
                 val keepAliveOn = ui.keepAliveMinutes > 0
                 SettingRow(

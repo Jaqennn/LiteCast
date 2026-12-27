@@ -117,7 +117,9 @@
     <string name="lc_network_lan">局域网已连接</string>
     <string name="lc_network_unavailable">网络未连接</string>
     <string name="lc_setting_online_lyrics">在线匹配歌词</string>
-    <string name="lc_setting_online_lyrics_desc">听歌时按歌名查询公开歌词，仅发送曲目信息</string>
+    <string name="lc_setting_online_lyrics_desc">听歌时按歌名查询公开歌词，仅发送曲目信息。与「匹配手机歌词」只能开一个</string>
+    <string name="lc_setting_sync_music">匹配手机歌词并对齐声音</string>
+    <string name="lc_setting_sync_music_desc">声音延后约 2 秒来对齐手机歌词；暂停、切歌、拖进度也会慢约 2 秒。与「在线匹配歌词」只能开一个</string>
     <string name="lc_music_dlna">DLNA 音频</string>
     <string name="lc_music_playing">播放中</string>
     <string name="lc_music_paused">已暂停</string>

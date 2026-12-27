@@ -40,6 +40,10 @@ jobs:
         run: |
           g++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -Iapp/src/main/cpp app/src/main/cpp/tests/timeline_flush_test.cpp -o /tmp/timeline-test
           /tmp/timeline-test
+          g++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -Iapp/src/main/cpp app/src/main/cpp/tests/timeline_sync_test.cpp -o /tmp/timeline-sync-test
+          /tmp/timeline-sync-test
+          g++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -Iapp/src/main/cpp app/src/main/cpp/tests/timeline_music_test.cpp -o /tmp/timeline-music-test
+          /tmp/timeline-music-test
           rm -rf /tmp/uxplay-test
           mkdir -p /tmp/uxplay-test
           cp -r app/src/main/cpp/third_party/UxPlay/lib /tmp/uxplay-test/lib

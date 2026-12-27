@@ -40,6 +40,7 @@ struct AudioConfig {
     const bool realtimePriority; // decoder: request realtime priority
     const bool lowLatency;       // low-latency decoder + oboe low-latency output
     const bool benchmarkLog;     // periodically log decoder stats
+    const bool syncMusic;        // play buffered music (ALAC) at the sender's presentation time
 };
 
 struct CodecFormat {
@@ -93,6 +94,15 @@ struct AudioEngine {
             mOutputActive = false;
         }
         if (mTimeline) mTimeline->requestFlush();
+        mHaveRtp.store(false, std::memory_order_release);
+    }
+
+    // RTP time of the sample being heard now, -1 = unknown
+    int64_t heardRtp() {
+        if (!mHaveRtp.load(std::memory_order_acquire)) return -1;
+        std::unique_lock<std::mutex> lk(mRebuildLock, std::try_to_lock);
+        if (!lk.owns_lock() || !mTimeline) return -1;
+        return (int64_t)(mRtpEnd.load(std::memory_order_relaxed) - (uint32_t)mTimeline->unheardFrames());
     }
 
     void flush() {
@@ -101,6 +111,7 @@ struct AudioEngine {
         std::lock_guard<std::mutex> lk(mRebuildLock);
         if (mTimeline) mTimeline->requestFlush();
         mRetryAtNs = 0;
+        mHaveRtp.store(false, std::memory_order_release);
         mLastDiagnosticNs = 0;
         mPackets = 0;
         litecast_trace("audio.flush.applied");
@@ -144,7 +155,7 @@ struct AudioEngine {
     }
 
     // touches decoder: must not run concurrently with stop()
-    void decode(const uint8_t *data, size_t len, int ct, int64_t ptsNs) {
+    void decode(const uint8_t *data, size_t len, int ct, int64_t ptsNs, uint32_t rtp) {
         // Drop packets safely while output is paused or gated (prevents premature decoder
         // creation and queue buildup during HDMI -> AirPlay handoff buffer).
         if (!mRunning.load(std::memory_order_acquire)) return;
@@ -168,7 +179,15 @@ struct AudioEngine {
         const bool changed = ct != mDecoder.ct || wantConfig != mDecoder.format;
         if (changed || (!mDecoder.decoder && monoNs() >= mRetryAtNs)) {
             mDecoder = {}; // release old decoder first to free resources
-            if (changed) mTimeline->requestFlush();
+            if (changed) {
+                mTimeline->requestFlush();
+                mHaveRtp.store(false, std::memory_order_release);
+                // Mirroring and video sound (AAC) keep the low-latency path.
+                mTimeline->setSynchronized(ct == CT_ALAC && mApplied->syncMusic);
+                // Buffered music has no picture to match, so ride out short pauses in delivery
+                // instead of running dry and cutting the burst that follows.
+                mTimeline->setMinimumCushionMs(ct == CT_ALAC ? MUSIC_CUSHION_MS : 0);
+            }
             // codec switch is a discontinuity; reanchor before spawning the new drain thread
             mTimeline->reanchorTracker();
             litecast_trace("audio.decoder.init.begin");
@@ -180,7 +199,13 @@ struct AudioEngine {
             litecast_trace(mDecoder.decoder ? "audio.decoder.init.ready" : "audio.decoder.init.failed");
             mRetryAtNs = mDecoder.decoder ? 0 : monoNs() + DECODER_RETRY_NS;
         }
-        if (mDecoder.decoder && !mDecoder.decoder->decode(data, len, ptsNs))
+        int64_t mediaNs = ptsNs;
+        if (ct == CT_ALAC) {
+            const int64_t at = noteMusicPacket(rtp, wantConfig.spf);
+            // Sample time has no clock corrections in it, which would read as gaps or late packets.
+            if (!mApplied->syncMusic) mediaNs = at;
+        }
+        if (mDecoder.decoder && !mDecoder.decoder->decode(data, len, mediaNs))
             mDecodeErrors.fetch_add(1, std::memory_order_relaxed);
         ++mPackets;
         const int64_t now = monoNs();
@@ -191,10 +216,56 @@ struct AudioEngine {
             // Numeric, bounded, rate-limited snapshots; no fsync on the audio path.
             litecast_trace_audio(ct, wantConfig.spf, t.backlogMs, t.tunedCushionMs,
                 d.meanUs, d.maxUs, mDecodeErrors.load(), mPackets, ptsNs / 1000000);
+            if (ct == CT_ALAC) {
+                char stage[128];
+                snprintf(stage, sizeof(stage), "audio.music lead_ms=%lld max_gap_ms=%lld trims=%u drops=%u silences=%u underruns=%u",
+                         (long long)(ptsNs ? (ptsNs - wallNs()) / 1000000 : 0), (long long)(mMaxGapNs / 1000000),
+                         t.metrics.trims, t.metrics.drops, t.metrics.silences, t.metrics.underruns);
+                litecast_trace(stage);
+                mMaxGapNs = 0;
+            }
+            if (ct == CT_ALAC && mApplied->syncMusic) {
+                const auto s = mTimeline->syncDebug();
+                char stage[96];
+                snprintf(stage, sizeof(stage), "audio.sync lead_ms=%d segments=%u skips=%u holds=%u",
+                         s.leadMs, s.segments, s.skips, s.holds);
+                litecast_trace(stage);
+            }
         }
     }
 
 private:
+    // returns the packet's position on a continuous sample timeline
+    int64_t noteMusicPacket(uint32_t rtp, int spf) {
+        const int64_t now = monoNs();
+        const int64_t gap = mRtpAtNs.load(std::memory_order_relaxed) ? now - mRtpAtNs.load(std::memory_order_relaxed) : 0;
+        mMaxGapNs = std::max(mMaxGapNs, gap);
+        if (gap > 150'000'000LL) {
+            char stage[96];
+            snprintf(stage, sizeof(stage), "audio.gap ms=%lld rtp_step=%d queue_ms=%lld", (long long)(gap / 1000000),
+                     (int)(int32_t)(rtp - mLastRtp), (long long)(mTimeline->unheardFrames() * 1000 / mSampleRate));
+            litecast_trace(stage);
+        }
+        mFrame = mHaveFrame ? mFrame + (int32_t)(rtp - mLastRtp) : FIRST_FRAME;
+        if (mFrame < 0) mFrame = FIRST_FRAME;
+        mHaveFrame = true;
+        mLastRtp = rtp;
+        mRtpEnd.store(rtp + (uint32_t)spf, std::memory_order_relaxed);
+        mRtpAtNs.store(now, std::memory_order_relaxed);
+        mHaveRtp.store(true, std::memory_order_release);
+        return mFrame / mSampleRate * NS_PER_SEC + mFrame % mSampleRate * NS_PER_SEC / mSampleRate;
+    }
+
+    static constexpr int MUSIC_CUSHION_MS = 300;
+    static constexpr int64_t FIRST_FRAME = 1LL << 32;  // room to move back
+    std::atomic<bool> mHaveRtp{false};
+    std::atomic<uint32_t> mRtpEnd{0};       // sample time after the newest packet
+    std::atomic<int64_t> mRtpAtNs{0};       // when it arrived
+    int64_t mMaxGapNs = 0;                  // decode-thread-only from here on
+    int64_t mFrame = 0;
+    uint32_t mLastRtp = 0;
+    bool mHaveFrame = false;
+
     static int ctIndex(int ct) {
         switch (ct) {
             case CT_ALAC:    return 0;
@@ -273,10 +344,10 @@ void audio_engine_set_default_stream_values(int sampleRate, int framesPerBurst) 
 
 bool audio_engine_configure(AudioEngine *engine, int cushionMs, int percentilePct,
                             int oboeBufferFrames, bool forceSwAlac, bool forceSwAac,
-                            bool realtimePriority, bool lowLatency, bool benchmarkLog) {
+                            bool realtimePriority, bool lowLatency, bool benchmarkLog, bool syncMusic) {
     if (!engine) return false;
     return engine->configure({cushionMs, percentilePct, oboeBufferFrames, forceSwAlac, forceSwAac,
-                              realtimePriority, lowLatency, benchmarkLog});
+                              realtimePriority, lowLatency, benchmarkLog, syncMusic});
 }
 
 void audio_engine_set_client_gain(AudioEngine *engine, float gain) {
@@ -285,6 +356,10 @@ void audio_engine_set_client_gain(AudioEngine *engine, float gain) {
 
 void audio_engine_flush(AudioEngine *engine) {
     if (engine) engine->flush();
+}
+
+int64_t audio_engine_heard_rtp(AudioEngine *engine) {
+    return engine ? engine->heardRtp() : -1;
 }
 
 void audio_engine_on_format(AudioEngine *engine, int ct, int spf) {
@@ -311,9 +386,9 @@ void audio_engine_destroy(AudioEngine *engine) {
 }
 
 // decode straight from RAOP audio callback, no JNI crossing
-void audio_engine_decode(AudioEngine *engine, const uint8_t *data, int len, int ct, int64_t pts_ns) {
+void audio_engine_decode(AudioEngine *engine, const uint8_t *data, int len, int ct, int64_t pts_ns, uint32_t rtp) {
     if (engine && data && len > 0) {
-        engine->decode(data, (size_t)len, ct, pts_ns);
+        engine->decode(data, (size_t)len, ct, pts_ns, rtp);
     }
 }
 
