@@ -351,6 +351,10 @@ open class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener
     private val _positionMs = MutableStateFlow(0L)
     val positionMs = _positionMs.asStateFlow()
 
+    // LiteCast: counts sender progress reports. A repeat reports the same 0 again, which positionMs cannot show.
+    private val _progressReports = MutableStateFlow(0)
+    internal val progressReports = _progressReports.asStateFlow()
+
     private val _durationMs = MutableStateFlow(0L)
     val durationMs = _durationMs.asStateFlow()
 
@@ -2165,8 +2169,8 @@ open class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener
         val repeated = data.contentEquals(_coverArtBytes)
         val decoded = if (repeated) null else BitmapFactory.decodeByteArray(data, 0, data.size) ?: return
         _postSender {
-            if (repeated && _trackInfo.value.coverArt != null) return@_postSender
-            // A reset queued before this callback may have cleared the cover it repeats.
+            // Compared again: another cover or a reset may have been queued before this callback.
+            if (repeated && data.contentEquals(_coverArtBytes) && _trackInfo.value.coverArt != null) return@_postSender
             val bmp = decoded ?: BitmapFactory.decodeByteArray(data, 0, data.size) ?: return@_postSender
             _coverArtBytes = data
             _trackInfo.value = _trackInfo.value.copy(coverArt = bmp)
@@ -2187,6 +2191,7 @@ open class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener
             _identifyAudioTrack()
             _progressBaseMs = posMs
             _progressBaseTime = SystemClock.elapsedRealtime()
+            _progressReports.value++
             _playing.value = true
             _updatePlaybackState()
             _refreshDacpPlayer()

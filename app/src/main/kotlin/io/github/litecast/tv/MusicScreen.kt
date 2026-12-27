@@ -3,7 +3,6 @@ package io.github.litecast.tv
 import android.content.Context
 import android.content.SharedPreferences
 import android.graphics.Bitmap
-import android.os.SystemClock
 import android.text.format.DateFormat
 import androidx.core.graphics.scale
 import androidx.core.os.ConfigurationCompat
@@ -71,7 +70,7 @@ internal fun AirPlayMusic(svc: AirPlayService, onBack: () -> Unit) {
     val track = svc.trackInfo.collectOr(TrackInfo())
     val duration = svc.durationMs.collectOr(0L)
     val playing = svc.playing.collectOr(true)
-    val anchor = svc.positionMs.collectOr(0L)
+    val anchor = svc.progressReports.collectOr(0)
     val position by produceState(svc.currentPositionMs(), svc) {
         while (true) { value = svc.currentPositionMs(); delay(200) }
     }
@@ -115,19 +114,13 @@ internal fun DlnaMusic(svc: AirPlayService, title: String, info: VideoPlaybackIn
         coverArt = cover,
     )
     MusicWithLyrics(track, info.positionMs, info.durationMs, info.playing, stringResource(R.string.lc_music_dlna),
-        true, onBack, creditsReady = credits != null,
-        clock = remember(info) {
-            // The player reports four times a second; count on from its last report.
-            val since = SystemClock.elapsedRealtime()
-            val rate = if (info.playing && !info.buffering) info.speed else 0f
-            LyricClock(info) { info.positionMs + ((SystemClock.elapsedRealtime() - since) * rate).toLong() }
-        })
+        true, onBack, creditsReady = credits != null)
 }
 
 @Composable
 private fun MusicWithLyrics(track: TrackInfo, position: Long, duration: Long, playing: Boolean,
                             source: String, dlna: Boolean, onBack: () -> Unit, creditsReady: Boolean = true,
-                            clock: LyricClock) {
+                            clock: LyricClock? = null) {
     val car = remember(track.title, track.artist, dlna) { if (dlna) null else carLyric(track.title, track.artist) }
     val song = if (car == null) track else track.copy(title = car.title, artist = car.artist)
     val context = LocalContext.current
@@ -174,8 +167,8 @@ internal fun rememberActiveLyric(lines: List<LyricLine>, playing: Boolean, clock
             val now = clock.now()
             value = activeLyric(lines, now)
             if (!playing) break
-            // Checked again within a second in case the clock was held up meanwhile.
-            delay((untilNextLyric(lines, now) ?: break).coerceIn(1L, 1000L))
+            // Checked again within a second, also after the last cue, in case the song starts over.
+            delay((untilNextLyric(lines, now) ?: 1000L).coerceIn(1L, 1000L))
         }
     }
     return active
@@ -185,7 +178,7 @@ internal fun rememberActiveLyric(lines: List<LyricLine>, playing: Boolean, clock
 internal fun MusicContent(
     track: TrackInfo, position: Long, duration: Long, playing: Boolean,
     source: String, dlna: Boolean = false, lines: List<LyricLine> = emptyList(), onBack: () -> Unit = {},
-    lyricClock: LyricClock = LyricClock(position) { position }, lyricTitle: Boolean = false,
+    lyricClock: LyricClock? = null, lyricTitle: Boolean = false,
 ) {
     val art = track.coverArt
     val brightness by animateFloatAsState(if (playing) 1f else .9f, tween(120), label = "musicBrightness")
@@ -221,7 +214,9 @@ internal fun MusicContent(
                     Spacer(Modifier.height(width * .0123f))
                     TrackCredits(track, width, compact = true)
                 }
-                LyricViewport(lines, rememberActiveLyric(lines, playing, lyricClock), brightness, width, Modifier.weight(1f).height(minOf(width * .273f, height * .60f)))
+                // Without a clock the cue follows the reported position.
+                val active = if (lyricClock == null) activeLyric(lines, position) else rememberActiveLyric(lines, playing, lyricClock)
+                LyricViewport(lines, active, brightness, width, Modifier.weight(1f).height(minOf(width * .273f, height * .60f)))
             } else {
                 Sleeve(art, minOf(width * .306f, height * .59f), brightness)
                 Spacer(Modifier.weight(1f))

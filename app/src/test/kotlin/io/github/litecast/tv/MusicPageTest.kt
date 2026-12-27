@@ -87,6 +87,22 @@ class MusicPageTest {
         assertEquals(0, active)
     }
 
+    @Test fun aSongThatStartsOverLeavesItsLastCue() {
+        val lines = listOf(LyricLine(1_000, "a"), LyricLine(5_000, "b"))
+        compose.mainClock.autoAdvance = false
+        var offset = 6_000L
+        var active = -2
+        compose.setContent {
+            active = rememberActiveLyric(lines, true, LyricClock(0) { compose.mainClock.currentTime + offset })
+        }
+        compose.mainClock.advanceTimeBy(100)
+        assertEquals(1, active)
+        // The clock is wound back and nothing else changes.
+        compose.runOnUiThread { offset = 1_500L - compose.mainClock.currentTime }
+        compose.mainClock.advanceTimeBy(1_100)
+        assertEquals(0, active)
+    }
+
     @Test fun changingTheCoverNeverDropsTheBackgroundTint() {
         fun cover(color: Int) = Bitmap.createBitmap(16, 16, Bitmap.Config.ARGB_8888).apply { eraseColor(color) }
         var art by mutableStateOf(cover(0xFF2040A0.toInt()))
