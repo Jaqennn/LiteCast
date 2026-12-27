@@ -86,8 +86,20 @@ internal fun AirPlayMusic(svc: AirPlayService, onBack: () -> Unit) {
     val prefs = LocalContext.current.getSharedPreferences(Prefs.NAME, Context.MODE_PRIVATE)
     val name by remember(prefs) { prefs.observe { this[Prefs.SERVER_NAME] } }.collectAsState(prefs[Prefs.SERVER_NAME])
     BackHandler(onBack = onBack)
-    MusicWithLyrics(track, position, duration, playing, stringResource(R.string.lc_player_music, name), false, onBack,
-        clock = LyricClock(heard) { heard.at(SystemClock.elapsedRealtime()) })
+    val onlineLyrics by remember(prefs) { prefs.observe { getBoolean(ONLINE_LYRICS_PREF, true) } }
+        .collectAsState(prefs.getBoolean(ONLINE_LYRICS_PREF, true))
+    val delaySound by remember(prefs) { prefs.observe { this[Prefs.SYNC_MUSIC] } }.collectAsState(prefs[Prefs.SYNC_MUSIC])
+    MusicKeys { open, close ->
+        MusicWithLyrics(track, position, duration, playing, stringResource(R.string.lc_player_music, name), false, onBack,
+            clock = LyricClock(heard) { heard.at(SystemClock.elapsedRealtime()) })
+        if (open) MusicControls(playing, onlineLyrics, delaySound,
+            onPrevious = { svc.dacpController?.prevItem() },
+            onPlayPause = svc::togglePlayPause,
+            onNext = { svc.dacpController?.nextItem() },
+            onToggleLyrics = { prefs.setOnlineLyrics(!onlineLyrics) },
+            onToggleDelay = { prefs.setDelaySound(!delaySound) },
+            onClose = close)
+    }
 }
 
 @Composable
@@ -170,8 +182,10 @@ private fun MusicWithLyrics(track: TrackInfo, position: Long, duration: Long, pl
     val result by key(controller) { controller.result.collectAsState() }
     val lines = result?.takeIf { it.track == query }?.lines.orEmpty()
     // Full lyrics replace the sender's single line; without them that line is all there is.
-    MusicContent(if (lines.isEmpty()) track else song, position, duration, playing, source, dlna, lines, onBack,
-        clock, lyricTitle = car != null && lines.isEmpty())
+    // The real title returns for a moment when the phone locks or pauses, so the last line stays for the song.
+    val line = remember(song.title, song.artist) { arrayOfNulls<String>(1) }
+    if (car != null) line[0] = track.title
+    MusicContent(song, position, duration, playing, source, dlna, lines, onBack, clock, carLine = line[0])
 }
 
 /** A position and when it was measured. It then just runs on; only a real jump, such as a seek, replaces it. */
@@ -203,7 +217,7 @@ internal fun rememberActiveLyric(lines: List<LyricLine>, playing: Boolean, clock
 internal fun MusicContent(
     track: TrackInfo, position: Long, duration: Long, playing: Boolean,
     source: String, dlna: Boolean = false, lines: List<LyricLine> = emptyList(), onBack: () -> Unit = {},
-    lyricClock: LyricClock = LyricClock(position) { position }, lyricTitle: Boolean = false,
+    lyricClock: LyricClock = LyricClock(position) { position }, carLine: String? = null,
 ) {
     val art = track.coverArt
     val brightness by animateFloatAsState(if (playing) 1f else .9f, tween(120), label = "musicBrightness")
@@ -243,7 +257,12 @@ internal fun MusicContent(
             } else {
                 Sleeve(art, minOf(width * .306f, height * .59f), brightness)
                 Spacer(Modifier.weight(1f))
-                Box(Modifier.width(width * .397f)) { TrackCredits(track, width, compact = false, lyricTitle) }
+                if (carLine == null) Box(Modifier.width(width * .397f)) { TrackCredits(track, width, compact = false) }
+                // The line is centred on the cover; credits sit apart at the top, so neither moves the other.
+                else Box(Modifier.width(width * .397f).fillMaxHeight()) {
+                    Box(Modifier.align(Alignment.TopStart)) { TrackCredits(track, width, compact = true) }
+                    Box(Modifier.align(Alignment.CenterStart)) { CarLine(carLine, width) }
+                }
             }
         }
         Column(Modifier.align(Alignment.BottomCenter).fillMaxWidth()
@@ -270,40 +289,34 @@ internal fun MusicContent(
     }
 }
 
-/** Font size as a fraction of the screen width, and the lines allowed at that size. */
-private val titleSteps = listOf(.048f to 2, .040f to 3, .034f to 4, .028f to 5)
+/** One size for every car lyric, as a fraction of the screen width, and its lines. Smaller only if that is not enough. */
+private val carLineSteps = listOf(.034f to 5, .028f to 6)
 
-/**
- * Senders with car Bluetooth lyrics (QQ Music and others) put the current lyric in the title field,
- * so that title steps down until a long sentence fits. Ordinary titles keep one size and two lines.
- */
+private fun titleStyle(width: Dp, fraction: Float): TextStyle {
+    val size = (width.value * fraction).sp
+    return Tv.Title.copy(fontSize = size, lineHeight = size * 1.2f, fontWeight = FontWeight.Normal)
+}
+
+/** The single line a sender with car Bluetooth lyrics (QQ Music and others) provides. */
 @Composable
-private fun TrackTitle(title: String, width: Dp, compact: Boolean, lyric: Boolean) {
-    fun style(fraction: Float): TextStyle {
-        val size = (width.value * fraction).sp
-        return Tv.Title.copy(fontSize = size, lineHeight = size * 1.2f, fontWeight = FontWeight.Normal)
-    }
-    if (!lyric) {
-        Text(title, style = style(if (compact) .0265f else .048f), maxLines = 2, overflow = TextOverflow.Ellipsis)
-        return
-    }
+private fun CarLine(title: String, width: Dp) {
     val measurer = rememberTextMeasurer()
     BoxWithConstraints {
         val available = constraints.maxWidth
         val (fraction, lines) = remember(title, width, available, measurer) {
-            titleSteps.firstOrNull { (fraction, lines) ->
-                !measurer.measure(title, style(fraction), maxLines = lines,
+            carLineSteps.firstOrNull { (fraction, lines) ->
+                !measurer.measure(title, titleStyle(width, fraction), maxLines = lines,
                     constraints = Constraints(maxWidth = available)).hasVisualOverflow
-            } ?: titleSteps.last()
+            } ?: carLineSteps.last()
         }
-        Text(title, style = style(fraction), maxLines = lines, overflow = TextOverflow.Ellipsis)
+        Text(title, style = titleStyle(width, fraction), maxLines = lines, overflow = TextOverflow.Ellipsis)
     }
 }
 
 @Composable
-private fun TrackCredits(track: TrackInfo, width: Dp, compact: Boolean, lyric: Boolean = false) {
+private fun TrackCredits(track: TrackInfo, width: Dp, compact: Boolean) {
     Column(Modifier.padding(end = if (compact) width * .03f else 0.dp)) {
-        TrackTitle(track.title, width, compact, lyric)
+        Text(track.title, style = titleStyle(width, if (compact) .0265f else .048f), maxLines = 2, overflow = TextOverflow.Ellipsis)
         Spacer(Modifier.height(width * if (compact) .0043f else .011f))
         Text(listOf(track.artist, track.album).filter { it.isNotBlank() }.joinToString(" · "),
             style = Tv.Body.copy(color = Tv.LabelColor, fontSize = (width.value * if (compact) .0142f else .0175f).sp),

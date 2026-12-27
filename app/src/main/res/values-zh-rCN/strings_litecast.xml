@@ -121,6 +121,9 @@
     <string name="lc_setting_sync_music">匹配手机歌词并对齐声音</string>
     <string name="lc_setting_sync_music_desc">声音延后约 2 秒来对齐手机歌词；暂停、切歌、拖进度也会慢约 2 秒。与「在线匹配歌词」只能开一个</string>
     <string name="lc_music_dlna">DLNA 音频</string>
+    <string name="lc_control_pause">暂停</string>
+    <string name="lc_control_play">播放</string>
+    <string name="lc_control_hint">两项只能开一个。匹配手机歌词时，暂停约慢 2 秒</string>
     <string name="lc_music_playing">播放中</string>
     <string name="lc_music_paused">已暂停</string>
     <string name="lc_music_progress">播放进度</string>

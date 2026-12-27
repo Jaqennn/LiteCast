@@ -122,6 +122,9 @@
     <string name="lc_setting_sync_music">Match phone lyrics with sound delayed</string>
     <string name="lc_setting_sync_music_desc">Delays sound about 2 seconds to match the phone\'s lyrics; pausing, skipping and seeking are also about 2 seconds slower. Can\'t be on together with Match lyrics online</string>
     <string name="lc_music_dlna">DLNA audio</string>
+    <string name="lc_control_pause">Pause</string>
+    <string name="lc_control_play">Play</string>
+    <string name="lc_control_hint">Only one can be on. Matching phone lyrics makes pausing about 2 seconds slower</string>
     <string name="lc_music_playing">Playing</string>
     <string name="lc_music_paused">Paused</string>
     <string name="lc_music_progress">Playback progress</string>

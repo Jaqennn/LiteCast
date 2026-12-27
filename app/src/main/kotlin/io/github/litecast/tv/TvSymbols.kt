@@ -32,5 +32,7 @@ internal object TvSymbols {
     val Back = symbol("Back", "m13 5-7 7 7 7m-7-7h15")
     val Play = symbol("Play", "m7 4.5 12 7.5-12 7.5Z")
     val Pause = symbol("Pause", "M8 5v14m8-14v14")
+    val Previous = symbol("Previous", "m18 5-9 7 9 7ZM6 5v14")
+    val Next = symbol("Next", "m6 5 9 7-9 7ZM18 5v14")
     val Ethernet = symbol("Ethernet", "M4 5h16v11h-4v3H8v-3H4ZM8 6v4m4-4v4m4-4v4")
 }
