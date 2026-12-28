@@ -34,9 +34,12 @@ import androidx.compose.ui.semantics.ProgressBarRangeInfo
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.progressBarRangeInfo
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -53,6 +56,9 @@ import io.github.litecast.lyrics.LyricsController
 import io.github.litecast.lyrics.LyricsRepository
 import io.github.litecast.lyrics.ONLINE_LYRICS_PREF
 import io.github.litecast.lyrics.TrackQuery
+import io.github.litecast.lyrics.activeLyric
+import io.github.litecast.lyrics.carLyric
+import io.github.litecast.lyrics.untilNextLyric
 import io.github.litecast.lyrics.prefersSimplifiedLyrics
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -64,13 +70,15 @@ internal fun AirPlayMusic(svc: AirPlayService, onBack: () -> Unit) {
     val track = svc.trackInfo.collectOr(TrackInfo())
     val duration = svc.durationMs.collectOr(0L)
     val playing = svc.playing.collectOr(true)
+    val anchor = svc.progressReports.collectOr(0)
     val position by produceState(svc.currentPositionMs(), svc) {
         while (true) { value = svc.currentPositionMs(); delay(200) }
     }
     val prefs = LocalContext.current.getSharedPreferences(Prefs.NAME, Context.MODE_PRIVATE)
     val name by remember(prefs) { prefs.observe { this[Prefs.SERVER_NAME] } }.collectAsState(prefs[Prefs.SERVER_NAME])
     BackHandler(onBack = onBack)
-    MusicWithLyrics(track, position, duration, playing, stringResource(R.string.lc_player_music, name), false, onBack)
+    MusicWithLyrics(track, position, duration, playing, stringResource(R.string.lc_player_music, name), false, onBack,
+        clock = LyricClock(anchor, svc::currentPositionMs))
 }
 
 @Composable
@@ -93,10 +101,11 @@ internal fun DlnaMusic(svc: AirPlayService, title: String, info: VideoPlaybackIn
     val bytes = embeddedArt?.artworkData
     val artUri = credit(credits?.albumArtUri, embeddedArt?.artworkUri?.toString())
     val artwork = remember { DlnaArtwork(Diagnostics::appendDlna) }
-    val cover by key(snapshot, trackTitle, artUri, bytes) {
-        produceState<Bitmap?>(null) {
-            if (snapshot != null) value = artwork.load(artUri, snapshot.mediaUri, bytes, preferEmbedded = embeddedTrack)
-        }
+    // The title is not a key: it can change with every lyric line while the cover stays the same.
+    // The previous cover stays up while the next one loads, so the page never blinks to the placeholder.
+    val mediaUri = snapshot?.mediaUri
+    val cover by produceState<Bitmap?>(null, mediaUri, artUri, bytes, embeddedTrack) {
+        if (mediaUri != null) value = artwork.load(artUri, mediaUri, bytes, preferEmbedded = embeddedTrack)
     }
     val track = TrackInfo(
         title = trackTitle,
@@ -110,7 +119,10 @@ internal fun DlnaMusic(svc: AirPlayService, title: String, info: VideoPlaybackIn
 
 @Composable
 private fun MusicWithLyrics(track: TrackInfo, position: Long, duration: Long, playing: Boolean,
-                            source: String, dlna: Boolean, onBack: () -> Unit, creditsReady: Boolean = true) {
+                            source: String, dlna: Boolean, onBack: () -> Unit, creditsReady: Boolean = true,
+                            clock: LyricClock? = null) {
+    val car = remember(track.title, track.artist, dlna) { if (dlna) null else carLyric(track.title, track.artist) }
+    val song = if (car == null) track else track.copy(title = car.title, artist = car.artist)
     val context = LocalContext.current
     val prefs = remember(context) { context.getSharedPreferences(Prefs.NAME, Context.MODE_PRIVATE) }
     val scope = rememberCoroutineScope()
@@ -123,8 +135,8 @@ private fun MusicWithLyrics(track: TrackInfo, position: Long, duration: Long, pl
         val repository = LyricsRepository.get(context)
         LyricsController(scope, enabled) { query -> repository.lookup(query, simplify, enabled) }
     }
-    val query = remember(track.title, track.artist, track.album, duration, creditsReady) {
-        if (creditsReady) TrackQuery.from(track.title, track.artist, track.album, duration) else null
+    val query = remember(song.title, song.artist, song.album, duration, creditsReady) {
+        if (creditsReady) TrackQuery.from(song.title, song.artist, song.album, duration) else null
     }
     DisposableEffect(controller, query) {
         val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, changed ->
@@ -139,21 +151,38 @@ private fun MusicWithLyrics(track: TrackInfo, position: Long, duration: Long, pl
     }
     val result by key(controller) { controller.result.collectAsState() }
     val lines = result?.takeIf { it.track == query }?.lines.orEmpty()
-    MusicContent(track, position, duration, playing, source, dlna, lines, onBack)
+    // Full lyrics replace the sender's single line; without them that line is all there is.
+    MusicContent(if (lines.isEmpty()) track else song, position, duration, playing, source, dlna, lines, onBack,
+        clock, lyricTitle = car != null && lines.isEmpty())
+}
+
+/** Reads the playback position now. [anchor] changes whenever the position is corrected, e.g. by a seek. */
+internal class LyricClock(val anchor: Any?, val now: () -> Long)
+
+/** Wakes up when the next cue is due instead of polling. A seek, pause or new song starts over. */
+@Composable
+internal fun rememberActiveLyric(lines: List<LyricLine>, playing: Boolean, clock: LyricClock): Int {
+    val active by produceState(activeLyric(lines, clock.now()), lines, playing, clock.anchor) {
+        while (true) {
+            val now = clock.now()
+            value = activeLyric(lines, now)
+            if (!playing) break
+            // Checked again within a second, also after the last cue, in case the song starts over.
+            delay((untilNextLyric(lines, now) ?: 1000L).coerceIn(1L, 1000L))
+        }
+    }
+    return active
 }
 
 @Composable
 internal fun MusicContent(
     track: TrackInfo, position: Long, duration: Long, playing: Boolean,
     source: String, dlna: Boolean = false, lines: List<LyricLine> = emptyList(), onBack: () -> Unit = {},
+    lyricClock: LyricClock? = null, lyricTitle: Boolean = false,
 ) {
     val art = track.coverArt
     val brightness by animateFloatAsState(if (playing) 1f else .9f, tween(120), label = "musicBrightness")
-    val tint by key(art) {
-        produceState(Color.Transparent) {
-            if (art != null) value = withContext(Dispatchers.Default) { coverTint(art) }
-        }
-    }
+    val tint by rememberCoverTint(art)
     val clock by produceState("") {
         while (true) {
             val now = System.currentTimeMillis()
@@ -176,8 +205,8 @@ internal fun MusicContent(
             Spacer(Modifier.width(width * .0155f))
             Text(clock, style = mono)
         }
-        val side = width * if (hasLyrics) .06f else .125f
-        Row(Modifier.fillMaxSize().padding(start = side, end = side, top = height * .14f, bottom = height * .15f),
+        // Without lyrics the credits run to the same right margin as the header and progress bar.
+        Row(Modifier.fillMaxSize().padding(start = width * if (hasLyrics) .06f else .125f, end = width * .06f, top = height * .14f, bottom = height * .15f),
             verticalAlignment = Alignment.CenterVertically) {
             if (hasLyrics) {
                 Column(Modifier.width(width * (.88f * .42f))) {
@@ -185,11 +214,13 @@ internal fun MusicContent(
                     Spacer(Modifier.height(width * .0123f))
                     TrackCredits(track, width, compact = true)
                 }
-                LyricViewport(lines, position, brightness, width, Modifier.weight(1f).height(minOf(width * .273f, height * .60f)))
+                // Without a clock the cue follows the reported position.
+                val active = if (lyricClock == null) activeLyric(lines, position) else rememberActiveLyric(lines, playing, lyricClock)
+                LyricViewport(lines, active, brightness, width, Modifier.weight(1f).height(minOf(width * .273f, height * .60f)))
             } else {
                 Sleeve(art, minOf(width * .306f, height * .59f), brightness)
                 Spacer(Modifier.weight(1f))
-                Box(Modifier.width(width * .332f)) { TrackCredits(track, width, compact = false) }
+                Box(Modifier.width(width * .397f)) { TrackCredits(track, width, compact = false, lyricTitle) }
             }
         }
         Column(Modifier.align(Alignment.BottomCenter).fillMaxWidth()
@@ -216,12 +247,40 @@ internal fun MusicContent(
     }
 }
 
+/** Font size as a fraction of the screen width, and the lines allowed at that size. */
+private val titleSteps = listOf(.048f to 2, .040f to 3, .034f to 4, .028f to 5)
+
+/**
+ * Senders with car Bluetooth lyrics (QQ Music and others) put the current lyric in the title field,
+ * so that title steps down until a long sentence fits. Ordinary titles keep one size and two lines.
+ */
 @Composable
-private fun TrackCredits(track: TrackInfo, width: Dp, compact: Boolean) {
-    val titleSize = (width.value * if (compact) .0265f else .048f).sp
+private fun TrackTitle(title: String, width: Dp, compact: Boolean, lyric: Boolean) {
+    fun style(fraction: Float): TextStyle {
+        val size = (width.value * fraction).sp
+        return Tv.Title.copy(fontSize = size, lineHeight = size * 1.2f, fontWeight = FontWeight.Normal)
+    }
+    if (!lyric) {
+        Text(title, style = style(if (compact) .0265f else .048f), maxLines = 2, overflow = TextOverflow.Ellipsis)
+        return
+    }
+    val measurer = rememberTextMeasurer()
+    BoxWithConstraints {
+        val available = constraints.maxWidth
+        val (fraction, lines) = remember(title, width, available, measurer) {
+            titleSteps.firstOrNull { (fraction, lines) ->
+                !measurer.measure(title, style(fraction), maxLines = lines,
+                    constraints = Constraints(maxWidth = available)).hasVisualOverflow
+            } ?: titleSteps.last()
+        }
+        Text(title, style = style(fraction), maxLines = lines, overflow = TextOverflow.Ellipsis)
+    }
+}
+
+@Composable
+private fun TrackCredits(track: TrackInfo, width: Dp, compact: Boolean, lyric: Boolean = false) {
     Column(Modifier.padding(end = if (compact) width * .03f else 0.dp)) {
-        Text(track.title, style = Tv.Title.copy(fontSize = titleSize, lineHeight = titleSize * 1.2f,
-            fontWeight = FontWeight.Normal), maxLines = 2, overflow = TextOverflow.Ellipsis)
+        TrackTitle(track.title, width, compact, lyric)
         Spacer(Modifier.height(width * if (compact) .0043f else .011f))
         Text(listOf(track.artist, track.album).filter { it.isNotBlank() }.joinToString(" · "),
             style = Tv.Body.copy(color = Tv.LabelColor, fontSize = (width.value * if (compact) .0142f else .0175f).sp),
@@ -260,6 +319,12 @@ private fun RecordSleeve() {
             drawCircle(Color(0xFF20282F), radius * .035f)
         }
     })
+}
+
+/** Keeps the previous tint until the next is ready. Resetting it in between flashes the whole background. */
+@Composable
+internal fun rememberCoverTint(art: Bitmap?): State<Color> = produceState(Color.Transparent, art) {
+    value = if (art == null) Color.Transparent else withContext(Dispatchers.Default) { coverTint(art) }
 }
 
 /** A 16×16 sample quantized into 512 RGB buckets. No large copy of the session artwork. */

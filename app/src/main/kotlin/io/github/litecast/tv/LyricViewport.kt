@@ -29,19 +29,20 @@ import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.sp
 import io.github.litecast.lyrics.LyricLine
-import io.github.litecast.lyrics.activeLyric
 import kotlin.math.abs
 
+/** Share of the viewport faded out at the top, and again at the bottom. */
+private const val FADE = .21f
+
 @Composable
-internal fun LyricViewport(lines: List<LyricLine>, position: Long, brightness: Float, screenWidth: Dp, modifier: Modifier) {
-    val active = activeLyric(lines, position)
+internal fun LyricViewport(lines: List<LyricLine>, active: Int, brightness: Float, screenWidth: Dp, modifier: Modifier) {
     BoxWithConstraints(modifier.graphicsLayer {
         alpha = brightness
         compositingStrategy = CompositingStrategy.Offscreen
         clip = true
     }.drawWithCache {
-        val fade = Brush.verticalGradient(0f to Color.Transparent, .21f to Color.Black,
-            .79f to Color.Black, 1f to Color.Transparent)
+        val fade = Brush.verticalGradient(0f to Color.Transparent, FADE to Color.Black,
+            1f - FADE to Color.Black, 1f to Color.Transparent)
         onDrawWithContent { drawContent(); drawRect(fade, blendMode = BlendMode.DstIn) }
     }) {
         val list = rememberLazyListState()
@@ -57,8 +58,9 @@ internal fun LyricViewport(lines: List<LyricLine>, position: Long, brightness: F
         val quiet = Tv.Title.copy(fontSize = quietSize, lineHeight = quietSize * 1.35f, color = Color.White.copy(alpha = .38f))
 
         val activeText = lines.getOrNull(active)?.text.orEmpty()
-        val highlighted = remember(activeText, accent, textWidth, measurer) {
-            measurer.fitLyric(activeText, accent, textWidth, highlighted = true)
+        val clearHeight = with(density) { (maxHeight * (1f - 2 * FADE)).roundToPx() }
+        val highlighted = remember(activeText, accent, textWidth, clearHeight, measurer) {
+            measurer.fitHighlight(activeText, accent, textWidth, clearHeight)
         }
 
         LazyColumn(Modifier.fillMaxSize(), state = list, userScrollEnabled = false,
@@ -94,6 +96,20 @@ internal fun LyricViewport(lines: List<LyricLine>, position: Long, brightness: F
             previous = active
         }
     }
+}
+
+/** Shrink a long highlighted cue until all its rows are clear of the faded edges. */
+private fun TextMeasurer.fitHighlight(
+    text: String, style: TextStyle, width: Int, height: Int,
+): Pair<String, TextStyle> {
+    var fitted = text to style
+    for (scale in floatArrayOf(1f, .88f, .76f, .66f)) {
+        val size = style.fontSize * scale
+        fitted = fitLyric(text, style.copy(fontSize = size, lineHeight = style.lineHeight * scale), width, highlighted = true)
+        val rows = measure(fitted.first, fitted.second, constraints = Constraints(maxWidth = width))
+        if (rows.size.height <= height) break
+    }
+    return fitted
 }
 
 private fun TextMeasurer.fitLyric(

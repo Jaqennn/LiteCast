@@ -74,6 +74,24 @@ class LyricsTest {
         assertEquals(0, activeLyric(lines, 5000))
     }
 
+    @Test fun nextCueIsDueToTheMillisecond() {
+        val lines = LrcParser.parse("[00:10.25]one\n[00:14.37]two")
+        assertEquals(250L, untilNextLyric(lines, 10_000))
+        assertEquals(4120L, untilNextLyric(lines, 10_250))
+        assertEquals(1L, untilNextLyric(lines, 14_369))
+        assertNull(untilNextLyric(lines, 14_370))
+        assertNull(untilNextLyric(emptyList(), 0))
+    }
+
+    @Test fun carLyricsRevealTheSongSoEveryLineSharesOneLookup() {
+        val sent = carLyric("I used to rule the world", "Viva la Vida — Coldplay")!!
+        val whilePaused = TrackQuery.from("Viva la Vida", "Coldplay", "Viva la Vida", 242_000)
+        assertEquals(whilePaused, TrackQuery.from(sent.title, sent.artist, "Viva la Vida", 242_000))
+        assertEquals(CarLyric("Chamaig Hanaas Olhuu", "Maj7_Music 巴音孟克"), carLyric("line", "Chamaig Hanaas Olhuu — Maj7_Music 巴音孟克"))
+        for (artist in listOf("Coldplay", "", "Jay-Z", "A - B", " — B", "A — ")) assertNull(artist, carLyric("Song", artist))
+        assertNull(carLyric("", "Song — Singer"))
+    }
+
     @Test fun cachesHitsAndMissesAcrossInstancesAndExpiresBothLayersAt24Hours() {
         var now = 1_800_000_000_000L
         val dir = temp.newFolder()

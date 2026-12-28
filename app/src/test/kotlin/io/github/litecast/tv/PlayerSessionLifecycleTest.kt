@@ -705,6 +705,62 @@ class PlayerSessionLifecycleTest {
     }
 
     @Test
+    fun resentCoverKeepsTheSameBitmapAndIsRestoredAfterAReset() = withSender {
+        fun cover(color: Int) = java.io.ByteArrayOutputStream().also {
+            val bitmap = android.graphics.Bitmap.createBitmap(4, 4, android.graphics.Bitmap.Config.ARGB_8888)
+            bitmap.eraseColor(color)
+            bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it)
+        }.toByteArray()
+        onCoverArt(cover(0xFF2040A0.toInt()))
+        main.idle()
+        val first = trackInfo.value.coverArt
+        assertTrue(first != null)
+        onCoverArt(cover(0xFF2040A0.toInt()))
+        main.idle()
+        assertTrue(trackInfo.value.coverArt === first)
+        onConnectionDestroy()
+        onCoverArt(cover(0xFF2040A0.toInt())) // compared before the queued reset runs
+        main.idle()
+        onCoverArt(cover(0xFFA04020.toInt()))
+        main.idle()
+        assertTrue(trackInfo.value.coverArt != null && trackInfo.value.coverArt !== first)
+    }
+
+    @Test
+    fun aCoverThatReturnsBeforeTheQueueRunsIsNotSkipped() = withSender {
+        fun cover(color: Int) = java.io.ByteArrayOutputStream().also {
+            val bitmap = android.graphics.Bitmap.createBitmap(4, 4, android.graphics.Bitmap.Config.ARGB_8888)
+            bitmap.eraseColor(color)
+            bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it)
+        }.toByteArray()
+        val a = cover(0xFF2040A0.toInt())
+        val b = cover(0xFFA04020.toInt())
+        onCoverArt(a)
+        main.idle()
+        onCoverArt(b)
+        main.idle()
+        val shownB = trackInfo.value.coverArt
+        onCoverArt(a)
+        onCoverArt(b) // compared while b is still the current cover
+        main.idle()
+        val last = trackInfo.value.coverArt
+        assertTrue(last != null && last !== shownB)
+        onCoverArt(b)
+        main.idle()
+        assertTrue("b is current again, so repeating it changes nothing", trackInfo.value.coverArt === last)
+    }
+
+    @Test
+    fun repeatedProgressAtZeroIsStillReported() = withSender {
+        onProgress(0, 0, 44_100L * 60)
+        main.idle()
+        val before = progressReports.value
+        onProgress(0, 0, 44_100L * 60)
+        main.idle()
+        assertEquals(before + 1, progressReports.value)
+    }
+
+    @Test
     fun hlsAndUrlIgnoreCompanionUntilTheSameSetupHasTrackInformation() = withSender {
         withQueuedVideo {
             onVideoPreparing(78)

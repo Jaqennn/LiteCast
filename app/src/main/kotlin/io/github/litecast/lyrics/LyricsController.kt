@@ -36,6 +36,10 @@ internal class LyricsController(
 /** Receiver-side display calibration in milliseconds; independent of the audio timeline. */
 internal const val LYRICS_SYNC_OFFSET_MS = 0L
 
+/** How long the current cue stays active, or null after the last one. */
+internal fun untilNextLyric(lines: List<LyricLine>, positionMs: Long): Long? =
+    lines.getOrNull(activeLyric(lines, positionMs) + 1)?.let { it.timeMs - LYRICS_SYNC_OFFSET_MS - positionMs }
+
 /** Last cue at or before the read-only playback clock. Also works after a backward seek. */
 internal fun activeLyric(lines: List<LyricLine>, positionMs: Long): Int {
     val time = positionMs + LYRICS_SYNC_OFFSET_MS

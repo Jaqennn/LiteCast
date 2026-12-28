@@ -45,6 +45,21 @@ internal data class TrackQuery(
     }
 }
 
+/** The song behind a title field that carries the current lyric line. */
+internal data class CarLyric(val title: String, val artist: String)
+
+/**
+ * With car Bluetooth lyrics on, QQ Music sends the current line as the title and moves the real
+ * credits into the artist field as "title — artist". Null for ordinary credits.
+ */
+internal fun carLyric(title: String, artist: String): CarLyric? {
+    val at = artist.lastIndexOf(" — ")
+    if (title.isBlank() || at <= 0) return null
+    val song = artist.substring(0, at).trim()
+    val singer = artist.substring(at + 3).trim()
+    return if (song.isEmpty() || singer.isEmpty()) null else CarLyric(song, singer)
+}
+
 internal data class Candidate<T>(
     val title: String, val artist: String, val album: String, val durationMs: Long?, val value: T,
 )
