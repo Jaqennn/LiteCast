@@ -55,21 +55,26 @@ internal class VideoStartRecovery<T>(
         }
 
         if (hasIdrSlice) {
+            val prepend = if (!hasParamSet) paramSets else null
+            val prependSize = if (prepend != null) paramSetsBytes else 0
+            if (prependSize + size > maxBytes) {
+                if (!pending) {
+                    frames.clear()
+                    bytes = 0
+                    hasIdr = false
+                    overflowed = true
+                }
+                return
+            }
+
             frames.clear()
             bytes = 0
             hasIdr = false
             overflowed = false
 
-            val prepend = if (!hasParamSet) paramSets else null
-            val prependSize = if (prepend != null) paramSetsBytes else 0
             if (hasParamSet) {
                 paramSets = null
                 paramSetsBytes = 0
-            }
-
-            if (prependSize + size > maxBytes) {
-                overflowed = true
-                return
             }
             if (prepend != null) {
                 frames.add(prepend)
@@ -94,6 +99,8 @@ internal class VideoStartRecovery<T>(
 
     fun hasRetainedKeyframe(): Boolean = hasIdr && frames.isNotEmpty()
 
+    fun hasRetainedData(): Boolean = hasIdr || paramSets != null || frames.isNotEmpty()
+
     /** Starts or continues recovery using the already-retained pre-first-frame GOP. */
     fun beginFromRetained(delayMs: Long): Boolean {
         if (!hasRetainedKeyframe()) return false
@@ -109,13 +116,9 @@ internal class VideoStartRecovery<T>(
         return true
     }
 
-    /** Clears retained pre-first-frame data once the decoder has produced its first frame. */
+    /** Clears retained pre-first-frame data and closes recovery once the first frame is emitted. */
     fun onFirstFrameEmitted() {
-        clearRetainedBuffer()
-        if (!pending) {
-            attempts = 0
-            retainedMode = false
-        }
+        cancel()
     }
 
     fun append(frame: T, size: Int): Boolean {
@@ -160,9 +163,13 @@ internal class VideoStartRecovery<T>(
     private fun scheduleNext(token: Long, delayMs: Long) {
         schedule(delayMs) {
             if (token == generation && pending) {
+                val snapshot = frames.toList()
+                if (snapshot.isEmpty()) {
+                    cancel()
+                    return@schedule
+                }
                 attempts++
                 val isRetained = retainedMode
-                val snapshot = frames.toList()
                 try {
                     recover(snapshot)
                     if (token == generation) {
@@ -178,7 +185,7 @@ internal class VideoStartRecovery<T>(
                     failedAttempt()
                     if (token != generation) return@schedule
                     if (attempts < maxAttempts) {
-                        scheduleNext(token, if (isRetained) nextDelayMs() else DEFAULT_RETRY_DELAY_MS)
+                        scheduleNext(token, nextDelayMs())
                     } else {
                         cancel()
                         exhausted()

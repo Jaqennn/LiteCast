@@ -93,4 +93,40 @@ class AudioRecoveryTest {
         tasks.removeFirst().invoke()
         assertEquals(listOf("sps_pps", "bare_idr", "p1"), replayed)
     }
+
+    @Test fun onFirstFrameEmittedCancelsPendingAndResetsAttemptBudget() {
+        val tasks = ArrayDeque<() -> Unit>()
+        var attempts = 0
+        var exhaustedCount = 0
+        lateinit var recovery: VideoStartRecovery<String>
+        recovery = VideoStartRecovery(
+            schedule = { _, task -> tasks.add(task) },
+            recover = {
+                attempts++
+                if (attempts == 1) {
+                    // Simulate synchronous first-frame output inside recover().
+                    recovery.onFirstFrameEmitted()
+                } else {
+                    error("later failure")
+                }
+            },
+            failedAttempt = {},
+            exhausted = { exhaustedCount++ },
+            maxAttempts = 2,
+        )
+        recovery.retain("idr1", size = 4, hasParamSet = true, hasIdrSlice = true)
+        assertTrue(recovery.beginFromRetained(50L))
+        tasks.removeFirst().invoke()
+        assertFalse(recovery.pending)
+        assertFalse(recovery.hasRetainedData())
+
+        // A later recovery in the same session must still get the full maxAttempts budget (2).
+        recovery.retain("idr2", size = 4, hasParamSet = true, hasIdrSlice = true)
+        assertTrue(recovery.beginFromRetained(50L))
+        tasks.removeFirst().invoke()
+        assertEquals(0, exhaustedCount)
+        tasks.removeFirst().invoke()
+        assertEquals(1, exhaustedCount)
+        assertEquals(3, attempts)
+    }
 }
