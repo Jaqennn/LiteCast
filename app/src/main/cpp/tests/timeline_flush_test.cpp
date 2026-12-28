@@ -179,5 +179,34 @@ int main() {
         assert(dbg.backlogMs >= 98 && dbg.backlogMs <= 102);
     }
 
-    std::cout << "Timeline flush/hardCap/silence tests passed\n";
+    // Music cushion: the minimum holds output until 300ms is queued, survives a flush and tuning,
+    // rides out a 250ms delivery stall, and leaves a user-fixed cushion alone.
+    {
+        constexpr int SR = 44100, CH = 2, PACKET = 441;  // 10ms
+        TimelineBuffer tb(SR, CH, 0, 95);
+        tb.requestFlush();
+        tb.setMinimumCushionMs(300);
+        std::vector<int16_t> pcm(PACKET * CH, 999), out(PACKET * CH);
+        int64_t pts = 1'000'000'000LL;
+        auto send = [&] { tb.write(pcm.data(), pcm.size(), pts); pts += 10'000'000LL; };
+        for (int i = 0; i < 29; ++i) send();
+        tb.read(out.data(), PACKET);
+        assert(out[0] == 0);
+        send();
+        for (int i = 0; i < 25; ++i) {  // nothing arrives for 250ms
+            tb.read(out.data(), PACKET);
+            assert(out[0] == 999);
+        }
+        assert(tb.debugInfo().metrics.underruns == 0);
+        tb.requestFlush();
+        assert(tb.debugInfo().tunedCushionMs == 300);
+        tb.setMinimumCushionMs(0);
+        assert(tb.debugInfo().tunedCushionMs == 0);
+
+        TimelineBuffer fixed(SR, CH, 100, 95);
+        fixed.setMinimumCushionMs(300);
+        assert(fixed.debugInfo().tunedCushionMs == 100);
+    }
+
+    std::cout << "Timeline flush/hardCap/silence/music cushion tests passed\n";
 }

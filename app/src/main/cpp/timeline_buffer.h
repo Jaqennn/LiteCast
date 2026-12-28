@@ -127,7 +127,8 @@ public:
         const int64_t marginNs = std::max(durNs, mOutputBufferNs.load(std::memory_order_relaxed));
         const int64_t targetNs = (int64_t)(b + 1) * BUCKET_NS + marginNs;
         size_t samples = (size_t)(targetNs * mSampleRate / NS_PER_SEC) * mChannels;
-        if (samples < mFloor) samples = mFloor;
+        const size_t floor = std::max(mFloor, mMinimum);
+        if (samples < floor) samples = floor;
         if (samples > mCeil) samples = mCeil;
         mTuned.store(samples, std::memory_order_relaxed);
     }
@@ -138,7 +139,13 @@ public:
     void reset() {
         mHaveBase = false;
         std::fill(std::begin(mHist), std::end(mHist), 0);
-        mTuned.store(mFloor, std::memory_order_relaxed);
+        mTuned.store(std::max(mFloor, mMinimum), std::memory_order_relaxed);
+    }
+
+    // least the tuner may settle on; a cushion fixed by the user is left alone. Producer-thread only.
+    void setMinimumMs(int ms) {
+        mMinimum = mAdaptive ? msToSamples(mSampleRate, mChannels, ms) : 0;
+        mTuned.store(std::max(mFloor, mMinimum), std::memory_order_relaxed);
     }
 
     // latest tuned cushion in samples; any thread
@@ -174,6 +181,7 @@ private:
     std::atomic<size_t> mTuned;
     std::atomic<int64_t> mOutputBufferNs{0};  // output->producer: oboe output buffer duration
     int64_t mHist[NBUCKETS] = {};
+    size_t mMinimum = 0;                 // producer-only
     int64_t mBaseNs = 0;
     bool mHaveBase = false;
 };
@@ -228,6 +236,9 @@ public:
           mRing(2 * capOf(mTracker.ceil()) + (size_t)sampleRate * TRIM_THROTTLE_MS / 1000 * channels) {}
 
     void noteOutputBufferFrames(int frames) { mTracker.noteOutputBufferFrames(frames); }
+
+    // Producer-side, only right after requestFlush().
+    void setMinimumCushionMs(int ms) { mTracker.setMinimumMs(ms); }
 
     // producer: push samples
     void write(const int16_t *pcm, size_t samples, int64_t ptsNs) {

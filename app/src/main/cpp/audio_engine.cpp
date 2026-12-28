@@ -144,7 +144,7 @@ struct AudioEngine {
     }
 
     // touches decoder: must not run concurrently with stop()
-    void decode(const uint8_t *data, size_t len, int ct, int64_t ptsNs) {
+    void decode(const uint8_t *data, size_t len, int ct, int64_t ptsNs, uint32_t rtp) {
         // Drop packets safely while output is paused or gated (prevents premature decoder
         // creation and queue buildup during HDMI -> AirPlay handoff buffer).
         if (!mRunning.load(std::memory_order_acquire)) return;
@@ -168,7 +168,13 @@ struct AudioEngine {
         const bool changed = ct != mDecoder.ct || wantConfig != mDecoder.format;
         if (changed || (!mDecoder.decoder && monoNs() >= mRetryAtNs)) {
             mDecoder = {}; // release old decoder first to free resources
-            if (changed) mTimeline->requestFlush();
+            if (changed) { // also the first packet after flush(), pause() or a config change
+                mTimeline->requestFlush();
+                mHaveFrame = false;
+                // Buffered music has no picture to match, so ride out short pauses in delivery
+                // instead of running dry. Mirroring and video sound (AAC) stay low-latency.
+                mTimeline->setMinimumCushionMs(ct == CT_ALAC ? MUSIC_CUSHION_MS : 0);
+            }
             // codec switch is a discontinuity; reanchor before spawning the new drain thread
             mTimeline->reanchorTracker();
             litecast_trace("audio.decoder.init.begin");
@@ -180,7 +186,8 @@ struct AudioEngine {
             litecast_trace(mDecoder.decoder ? "audio.decoder.init.ready" : "audio.decoder.init.failed");
             mRetryAtNs = mDecoder.decoder ? 0 : monoNs() + DECODER_RETRY_NS;
         }
-        if (mDecoder.decoder && !mDecoder.decoder->decode(data, len, ptsNs))
+        const int64_t mediaNs = ct == CT_ALAC ? sampleTimeNs(rtp) : ptsNs;
+        if (mDecoder.decoder && !mDecoder.decoder->decode(data, len, mediaNs))
             mDecodeErrors.fetch_add(1, std::memory_order_relaxed);
         ++mPackets;
         const int64_t now = monoNs();
@@ -195,6 +202,22 @@ struct AudioEngine {
     }
 
 private:
+    // Music packets on a continuous sample timeline: sender clock corrections in ptsNs would
+    // otherwise read as gaps or late packets.
+    int64_t sampleTimeNs(uint32_t rtp) {
+        mFrame = mHaveFrame ? mFrame + (int32_t)(rtp - mLastRtp) : FIRST_FRAME;
+        if (mFrame <= 0) mFrame = FIRST_FRAME;
+        mHaveFrame = true;
+        mLastRtp = rtp;
+        return mFrame / mSampleRate * NS_PER_SEC + mFrame % mSampleRate * NS_PER_SEC / mSampleRate;
+    }
+
+    static constexpr int MUSIC_CUSHION_MS = 300;
+    static constexpr int64_t FIRST_FRAME = 1LL << 32;  // non-zero, with room to move back
+    int64_t mFrame = 0;       // guarded by mDecodeLock, like the next two
+    uint32_t mLastRtp = 0;
+    bool mHaveFrame = false;
+
     static int ctIndex(int ct) {
         switch (ct) {
             case CT_ALAC:    return 0;
@@ -311,9 +334,9 @@ void audio_engine_destroy(AudioEngine *engine) {
 }
 
 // decode straight from RAOP audio callback, no JNI crossing
-void audio_engine_decode(AudioEngine *engine, const uint8_t *data, int len, int ct, int64_t pts_ns) {
+void audio_engine_decode(AudioEngine *engine, const uint8_t *data, int len, int ct, int64_t pts_ns, uint32_t rtp) {
     if (engine && data && len > 0) {
-        engine->decode(data, (size_t)len, ct, pts_ns);
+        engine->decode(data, (size_t)len, ct, pts_ns, rtp);
     }
 }
 
