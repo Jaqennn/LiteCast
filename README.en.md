@@ -91,7 +91,7 @@ Open LiteCast once. For casts to pop up while you are watching something else, a
 
 - Video: ←/→ seek (hold to accelerate), OK play/pause, ↑/↓ show progress, Back hide bar / exit
 - Mirroring: Back twice disconnects
-- Music: OK play/pause, ←/→ previous/next, Back twice disconnects
+- Music: Back exits the screen (AirPlay music keeps playing in the background; DLNA audio stops); play/pause and track controls stay on the phone
 
 ## Undo
 
