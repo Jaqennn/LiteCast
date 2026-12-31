@@ -11,6 +11,7 @@ import android.opengl.EGLSurface
 import android.os.Looper
 import android.view.Surface
 import androidx.test.core.app.ApplicationProvider
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotSame
@@ -57,8 +58,31 @@ class VideoRendererLifecycleTest {
         0, 0, 0, 1, 0x65, 0x88.toByte(), 0x84.toByte(), 0x21, 0x11,
     )
 
+    private fun h264ParamSets(): ByteArray = byteArrayOf(
+        0, 0, 0, 1, 0x67, 0x42, 0x00, 0x1E,
+        0, 0, 0, 1, 0x68, 0xCE.toByte(), 0x3C, 0x80.toByte(),
+    )
+
+    private fun h264BareIdr(): ByteArray = byteArrayOf(
+        0, 0, 0, 1, 0x65, 0x88.toByte(), 0x84.toByte(), 0x21, 0x11,
+    )
+
     private fun h264PFrame(): ByteArray = byteArrayOf(
         0, 0, 0, 1, 0x41, 0x9A.toByte(), 0x24, 0x6C, 0x01,
+    )
+
+    private fun h265ParamSets(): ByteArray = byteArrayOf(
+        0, 0, 0, 1, 0x40, 0x01, 0x0C, 0x01, // VPS (type 32)
+        0, 0, 0, 1, 0x42, 0x01, 0x01, 0x01, // SPS (type 33)
+        0, 0, 0, 1, 0x44, 0x01, 0xC1.toByte(), 0x72, // PPS (type 34)
+    )
+
+    private fun h265BareIdr(): ByteArray = byteArrayOf(
+        0, 0, 0, 1, 0x26, 0x01, 0xAF.toByte(), 0x06, 0x11, // IDR_W_RADL (type 19)
+    )
+
+    private fun h265PFrame(): ByteArray = byteArrayOf(
+        0, 0, 0, 1, 0x02, 0x01, 0xD0.toByte(), 0x03, 0x01, // TRAIL_R (type 1)
     )
 
     private class FakeCodec(
@@ -68,13 +92,18 @@ class VideoRendererLifecycleTest {
         private val maxConcurrentInstances: AtomicInteger,
         private val failConfigure: Boolean = false,
         private val failDequeueInput: Boolean = false,
+        private val inputQueueFullAfterQueues: Int = -1,
+        private val failDequeueOutputAfterPolls: Int = -1,
         private val failRender: Boolean = false,
         private val emitOutputOnce: Boolean = true,
         private var delayedPolls: Int = 0,
+        private val queuedFrames: MutableList<ByteArray>? = null,
     ) : VideoCodecHandle {
         lateinit var outputSurface: Surface
         private var released = false
         private var outputRemaining = if (emitOutputOnce) 1 else 0
+        private var outputPolls = 0
+        private var queuedCount = 0
         private val inputBuf = ByteBuffer.allocate(4096)
 
         init {
@@ -95,16 +124,31 @@ class VideoRendererLifecycleTest {
 
         override fun dequeueInputBuffer(timeoutUs: Long): Int {
             if (failDequeueInput) throw IllegalStateException("amlogic omx runtime fault")
+            if (inputQueueFullAfterQueues >= 0 && queuedCount >= inputQueueFullAfterQueues) {
+                return MediaCodec.INFO_TRY_AGAIN_LATER
+            }
             return 0
         }
 
         override fun getInputBuffer(index: Int): ByteBuffer = inputBuf
 
         override fun queueInputBuffer(index: Int, offset: Int, size: Int, presentationTimeUs: Long, flags: Int) {
+            queuedCount++
             events.add("queue:$name")
+            if (queuedFrames != null && size > 0) {
+                val copy = ByteArray(size)
+                val dup = inputBuf.duplicate()
+                dup.position(offset)
+                dup.get(copy)
+                queuedFrames.add(copy)
+            }
         }
 
         override fun dequeueOutputBuffer(info: MediaCodec.BufferInfo, timeoutUs: Long): Int {
+            outputPolls++
+            if (failDequeueOutputAfterPolls > 0 && outputPolls >= failDequeueOutputAfterPolls) {
+                throw IllegalStateException("mtk omx async fault 0x80001000")
+            }
             if (delayedPolls > 0) {
                 delayedPolls--
                 return MediaCodec.INFO_TRY_AGAIN_LATER
@@ -458,6 +502,348 @@ class VideoRendererLifecycleTest {
             assertTrue(events.single { it.startsWith("video.first-frame ") }.contains("sw=true"))
         } finally {
             renderer.stopSession(6L)
+            surface.release()
+        }
+    }
+
+    @Test
+    fun asyncHwErrorAfterSplitParamSetsAndBareIdrReplaysCompleteSequenceOnSoftware() {
+        val (renderer, surface) = newRenderer()
+        val events = CopyOnWriteArrayList<String>()
+        val live = AtomicInteger()
+        val maxLive = AtomicInteger()
+        val diagnostics = CopyOnWriteArrayList<String>()
+        val swQueued = mutableListOf<ByteArray>()
+        val scheduled = ArrayDeque<Pair<Long, () -> Unit>>()
+        renderer.testScheduler = { delayMs, task -> scheduled.addLast(delayMs to task) }
+        renderer.diagnosticCallback = { diagnostics.add(it) }
+        renderer.testCandidateProvider = { _, _, swOnly ->
+            if (swOnly) VideoCodecCandidate("OMX.google.h264.decoder", isSoftware = true)
+            else VideoCodecCandidate("OMX.MTK.VIDEO.DECODER.AVC", isSoftware = false)
+        }
+        renderer.codecFactory = { name ->
+            val isHw = name.contains("MTK")
+            FakeCodec(
+                name = name,
+                events = events,
+                liveInstances = live,
+                maxConcurrentInstances = maxLive,
+                // Three synchronous drains (spsPps, bareIdr, pFrame) return TRY_AGAIN_LATER;
+                // the 4th poll runs asynchronously in _awaitFirstOutput and throws.
+                failDequeueOutputAfterPolls = if (isHw) 4 else -1,
+                emitOutputOnce = !isHw,
+                queuedFrames = if (isHw) null else swQueued,
+            )
+        }
+        val spsPps = h264ParamSets()
+        val bareIdr = h264BareIdr()
+        val pFrame = h264PFrame()
+        try {
+            renderer.setResolution(498, 1080)
+            renderer.startSession(7L)
+            // Split [SPS+PPS] followed by bare [IDR] and a [P-frame], with no second IDR.
+            renderer.feedFrame(spsPps, 1_000_000L, isH265 = false)
+            renderer.feedFrame(bareIdr, 2_000_000L, isH265 = false)
+            renderer.feedFrame(pFrame, 3_000_000L, isH265 = false)
+
+            assertFalse(
+                "Async HW error must not have fired synchronously during feedFrame",
+                diagnostics.any { it.startsWith("video.codec.error ") },
+            )
+
+            var steps = 0
+            while (scheduled.isNotEmpty() && steps < 20) {
+                steps++
+                scheduled.removeFirst().second.invoke()
+            }
+
+            assertEquals("Must never overlap codec instances during replay fallback", 1, maxLive.get())
+            assertTrue(diagnostics.any { it.startsWith("video.codec.fallback ") })
+            assertTrue(diagnostics.any { it.startsWith("video.first-frame ") && it.contains("OMX.google.h264.decoder") })
+            assertEquals(3, swQueued.size)
+            assertArrayEquals(spsPps, swQueued[0])
+            assertArrayEquals(bareIdr, swQueued[1])
+            assertArrayEquals(pFrame, swQueued[2])
+        } finally {
+            renderer.stopSession(7L)
+            surface.release()
+        }
+    }
+
+    @Test
+    fun asyncHwErrorAfterSplitH265ParamSetsAndBareIdrReplaysCompleteSequenceOnSoftware() {
+        val (renderer, surface) = newRenderer()
+        val events = CopyOnWriteArrayList<String>()
+        val live = AtomicInteger()
+        val maxLive = AtomicInteger()
+        val diagnostics = CopyOnWriteArrayList<String>()
+        val swQueued = mutableListOf<ByteArray>()
+        val scheduled = ArrayDeque<Pair<Long, () -> Unit>>()
+        renderer.testScheduler = { delayMs, task -> scheduled.addLast(delayMs to task) }
+        renderer.diagnosticCallback = { diagnostics.add(it) }
+        renderer.testCandidateProvider = { _, h265, swOnly ->
+            assertTrue(h265)
+            if (swOnly) VideoCodecCandidate("OMX.google.hevc.decoder", isSoftware = true)
+            else VideoCodecCandidate("OMX.MTK.VIDEO.DECODER.HEVC", isSoftware = false)
+        }
+        renderer.codecFactory = { name ->
+            val isHw = name.contains("MTK")
+            FakeCodec(
+                name = name,
+                events = events,
+                liveInstances = live,
+                maxConcurrentInstances = maxLive,
+                failDequeueOutputAfterPolls = if (isHw) 4 else -1,
+                emitOutputOnce = !isHw,
+                queuedFrames = if (isHw) null else swQueued,
+            )
+        }
+        val vpsSpsPps = h265ParamSets()
+        val bareIdr = h265BareIdr()
+        val pFrame = h265PFrame()
+        try {
+            renderer.setResolution(1920, 1080)
+            renderer.startSession(17L)
+            renderer.feedFrame(vpsSpsPps, 1_000_000L, isH265 = true)
+            renderer.feedFrame(bareIdr, 2_000_000L, isH265 = true)
+            renderer.feedFrame(pFrame, 3_000_000L, isH265 = true)
+
+            assertFalse(diagnostics.any { it.startsWith("video.codec.error ") })
+
+            var steps = 0
+            while (scheduled.isNotEmpty() && steps < 20) {
+                steps++
+                scheduled.removeFirst().second.invoke()
+            }
+
+            assertEquals(1, maxLive.get())
+            assertTrue(diagnostics.any { it.startsWith("video.codec.fallback ") })
+            assertTrue(diagnostics.any { it.startsWith("video.first-frame ") && it.contains("OMX.google.hevc.decoder") })
+            assertEquals(3, swQueued.size)
+            assertArrayEquals(vpsSpsPps, swQueued[0])
+            assertArrayEquals(bareIdr, swQueued[1])
+            assertArrayEquals(pFrame, swQueued[2])
+        } finally {
+            renderer.stopSession(17L)
+            surface.release()
+        }
+    }
+
+    @Test
+    fun startupFailureKeeps300msRetryWindowWithoutCountingHwPreFrameErrors() {
+        val (renderer, surface) = newRenderer()
+        val events = CopyOnWriteArrayList<String>()
+        val live = AtomicInteger()
+        val maxLive = AtomicInteger()
+        val diagnostics = CopyOnWriteArrayList<String>()
+        val scheduled = ArrayDeque<Pair<Long, () -> Unit>>()
+        var surfaceAvailable = false
+        renderer.testSurfaceProvider = { if (surfaceAvailable) surface else null }
+        renderer.testScheduler = { delayMs, task -> scheduled.addLast(delayMs to task) }
+        renderer.diagnosticCallback = { diagnostics.add(it) }
+        renderer.testCandidateProvider = { _, _, swOnly ->
+            if (swOnly) VideoCodecCandidate("OMX.google.h264.decoder", isSoftware = true)
+            else VideoCodecCandidate("OMX.amlogic.avc.decoder.awesome", isSoftware = false)
+        }
+        renderer.codecFactory = { name -> FakeCodec(name, events, live, maxLive) }
+
+        try {
+            renderer.setResolution(1280, 720)
+            renderer.startSession(18L)
+            renderer.feedFrame(h264Idr(), 1_000_000L, isH265 = false)
+
+            // Initial retry + two more startup failures must all keep the 300ms delay.
+            assertEquals(1, scheduled.size)
+            val (delay1, task1) = scheduled.removeFirst()
+            assertEquals(VideoStartRecovery.DEFAULT_RETRY_DELAY_MS, delay1)
+            task1()
+
+            assertEquals(1, scheduled.size)
+            val (delay2, task2) = scheduled.removeFirst()
+            assertEquals(VideoStartRecovery.DEFAULT_RETRY_DELAY_MS, delay2)
+            task2()
+
+            assertEquals(1, scheduled.size)
+            val (delay3, task3) = scheduled.removeFirst()
+            assertEquals(VideoStartRecovery.DEFAULT_RETRY_DELAY_MS, delay3)
+
+            // Surface becomes ready on the 3rd attempt: must still use HW decoder, not SW fallback.
+            surfaceAvailable = true
+            task3()
+
+            assertFalse(diagnostics.any { it.startsWith("video.codec.fallback ") })
+            assertTrue(
+                diagnostics.any {
+                    it.startsWith("video.first-frame ") &&
+                        it.contains("OMX.amlogic.avc.decoder.awesome") &&
+                        it.contains("sw=false")
+                },
+            )
+            assertEquals(1, live.get())
+        } finally {
+            renderer.stopSession(18L)
+            surface.release()
+        }
+    }
+
+    @Test
+    fun splitParamSetsAndBareIdrDuringRecoveryWaitPreserveParamSets() {
+        val (renderer, surface) = newRenderer()
+        val events = CopyOnWriteArrayList<String>()
+        val live = AtomicInteger()
+        val maxLive = AtomicInteger()
+        val swQueued = mutableListOf<ByteArray>()
+        val scheduled = ArrayDeque<Pair<Long, () -> Unit>>()
+        renderer.testScheduler = { delayMs, task -> scheduled.addLast(delayMs to task) }
+        renderer.testCandidateProvider = { _, _, swOnly ->
+            if (swOnly) VideoCodecCandidate("OMX.google.h264.decoder", isSoftware = true)
+            else VideoCodecCandidate("OMX.MTK.VIDEO.DECODER.AVC", isSoftware = false)
+        }
+        renderer.codecFactory = { name ->
+            val isHw = name.contains("MTK")
+            FakeCodec(
+                name = name,
+                events = events,
+                liveInstances = live,
+                maxConcurrentInstances = maxLive,
+                failDequeueInput = isHw,
+                emitOutputOnce = !isHw,
+                queuedFrames = if (isHw) null else swQueued,
+            )
+        }
+        val spsPps = h264ParamSets()
+        val bareIdr = h264BareIdr()
+        try {
+            renderer.setResolution(498, 1080)
+            renderer.startSession(19L)
+            // Initial HW failure schedules retained replay.
+            renderer.feedFrame(h264Idr(), 1_000_000L, isH265 = false)
+            assertTrue(scheduled.isNotEmpty())
+            val createsBeforeSplit = events.count { it.startsWith("create:") }
+
+            // During the pending wait window, split [SPS+PPS] + [bare IDR] arrive.
+            // Bare IDR must NOT yieldPendingToFreshKeyframe() and feed without [SPS+PPS].
+            renderer.feedFrame(spsPps, 2_000_000L, isH265 = false)
+            renderer.feedFrame(bareIdr, 3_000_000L, isH265 = false)
+            assertEquals(createsBeforeSplit, events.count { it.startsWith("create:") })
+
+            var steps = 0
+            while (scheduled.isNotEmpty() && steps < 20) {
+                steps++
+                scheduled.removeFirst().second.invoke()
+            }
+
+            assertEquals(2, swQueued.size)
+            assertArrayEquals(spsPps, swQueued[0])
+            assertArrayEquals(bareIdr, swQueued[1])
+        } finally {
+            renderer.stopSession(19L)
+            surface.release()
+        }
+    }
+
+    @Test
+    fun syncFirstFrameDuringReplaySurvivesSubsequentPFrameQueueFull() {
+        val (renderer, surface) = newRenderer()
+        val events = CopyOnWriteArrayList<String>()
+        val live = AtomicInteger()
+        val maxLive = AtomicInteger()
+        val diagnostics = CopyOnWriteArrayList<String>()
+        val swQueued = mutableListOf<ByteArray>()
+        val scheduled = ArrayDeque<Pair<Long, () -> Unit>>()
+        renderer.testScheduler = { delayMs, task -> scheduled.addLast(delayMs to task) }
+        renderer.diagnosticCallback = { diagnostics.add(it) }
+        renderer.testCandidateProvider = { _, _, swOnly ->
+            if (swOnly) VideoCodecCandidate("OMX.google.h264.decoder", isSoftware = true)
+            else VideoCodecCandidate("OMX.MTK.VIDEO.DECODER.AVC", isSoftware = false)
+        }
+        renderer.codecFactory = { name ->
+            val isHw = name.contains("MTK")
+            FakeCodec(
+                name = name,
+                events = events,
+                liveInstances = live,
+                maxConcurrentInstances = maxLive,
+                failDequeueOutputAfterPolls = if (isHw) 4 else -1,
+                // SW emits first frame on spsPps+bareIdr, then reports input queue full on the 3rd frame (pFrame).
+                inputQueueFullAfterQueues = if (isHw) -1 else 2,
+                emitOutputOnce = !isHw,
+                queuedFrames = if (isHw) null else swQueued,
+            )
+        }
+        val spsPps = h264ParamSets()
+        val bareIdr = h264BareIdr()
+        val pFrame = h264PFrame()
+        try {
+            renderer.setResolution(498, 1080)
+            renderer.startSession(20L)
+            renderer.feedFrame(spsPps, 1_000_000L, isH265 = false)
+            renderer.feedFrame(bareIdr, 2_000_000L, isH265 = false)
+            renderer.feedFrame(pFrame, 3_000_000L, isH265 = false)
+
+            var steps = 0
+            while (scheduled.isNotEmpty() && steps < 20) {
+                steps++
+                scheduled.removeFirst().second.invoke()
+            }
+
+            assertTrue(diagnostics.any { it.startsWith("video.first-frame ") && it.contains("OMX.google.h264.decoder") })
+            assertFalse(diagnostics.any { it.contains("stage=recovery-exhausted") })
+            assertEquals("Active SW decoder must remain alive after emitting first frame", 1, live.get())
+            assertEquals(2, swQueued.size)
+            assertArrayEquals(spsPps, swQueued[0])
+            assertArrayEquals(bareIdr, swQueued[1])
+        } finally {
+            renderer.stopSession(20L)
+            surface.release()
+        }
+    }
+
+    @Test
+    fun stopSessionAndResolutionChangeInvalidatePendingPreFirstFrameReplay() {
+        val (renderer, surface) = newRenderer()
+        val events = CopyOnWriteArrayList<String>()
+        val live = AtomicInteger()
+        val maxLive = AtomicInteger()
+        val scheduled = ArrayDeque<Pair<Long, () -> Unit>>()
+        renderer.testScheduler = { delayMs, task -> scheduled.addLast(delayMs to task) }
+        renderer.testCandidateProvider = { _, _, swOnly ->
+            if (swOnly) VideoCodecCandidate("OMX.google.h264.decoder", isSoftware = true)
+            else VideoCodecCandidate("OMX.MTK.VIDEO.DECODER.AVC", isSoftware = false)
+        }
+        renderer.codecFactory = { name ->
+            FakeCodec(
+                name = name,
+                events = events,
+                liveInstances = live,
+                maxConcurrentInstances = maxLive,
+                failDequeueInput = name.contains("MTK"),
+                emitOutputOnce = true,
+            )
+        }
+        try {
+            // Case 1: stopSession invalidates queued replay
+            renderer.setResolution(498, 1080)
+            renderer.startSession(8L)
+            renderer.feedFrame(h264Idr(), 1_000_000L, isH265 = false)
+            assertTrue(scheduled.isNotEmpty())
+            val createsBeforeStop = events.count { it.startsWith("create:") }
+            renderer.stopSession(8L)
+            while (scheduled.isNotEmpty()) scheduled.removeFirst().second.invoke()
+            assertEquals(createsBeforeStop, events.count { it.startsWith("create:") })
+            assertEquals(0, live.get())
+
+            // Case 2: setResolution in the same session invalidates stale replay
+            renderer.startSession(9L)
+            renderer.feedFrame(h264Idr(), 2_000_000L, isH265 = false)
+            assertTrue(scheduled.isNotEmpty())
+            val createsBeforeResize = events.count { it.startsWith("create:") }
+            renderer.setResolution(1080, 498, sessionId = 9L)
+            while (scheduled.isNotEmpty()) scheduled.removeFirst().second.invoke()
+            assertEquals(createsBeforeResize, events.count { it.startsWith("create:") })
+            assertEquals(0, live.get())
+        } finally {
+            renderer.stopSession(9L)
             surface.release()
         }
     }
