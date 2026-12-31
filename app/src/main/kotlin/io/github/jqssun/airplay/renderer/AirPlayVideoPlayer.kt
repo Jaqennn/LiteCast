@@ -68,6 +68,7 @@ data class PlayOptions(
     val title: String? = null,
     val liveTargetOffsetMs: Long? = null,
     val playWhenReady: Boolean = true,
+    val speed: Float = 1f,
 )
 
 // exoplayer calls stay on the main thread; native only reads the onPlaybackInfo snapshot
@@ -232,7 +233,11 @@ class AirPlayVideoPlayer(private val context: Context) {
         options.liveTargetOffsetMs?.let {
             item.setLiveConfiguration(MediaItem.LiveConfiguration.Builder().setTargetOffsetMs(it).build())
         }
-        onPlaybackInfo?.invoke(PlaybackSnapshot(startPositionSeconds, 0f, 0f, false, options.playWhenReady))
+        val initialSpeed = options.speed.coerceAtLeast(0.1f)
+        if (initialSpeed != 1f) {
+            p.playbackParameters = PlaybackParameters(initialSpeed)
+        }
+        onPlaybackInfo?.invoke(PlaybackSnapshot(startPositionSeconds, 0f, 0f, false, options.playWhenReady, speed = initialSpeed))
         if (startPositionSeconds > 0f && startPositionSeconds.isFinite()) {
             p.setMediaItem(item.build(), (startPositionSeconds * 1000).toLong())
         } else {
@@ -260,9 +265,13 @@ class AirPlayVideoPlayer(private val context: Context) {
         if (rate <= 0f) {
             p.playWhenReady = false
         } else {
-            p.playbackParameters = PlaybackParameters(rate.coerceAtLeast(0.1f))
+            val speed = resolveAirPlayRateSpeed(rate, p.playWhenReady, p.playbackParameters.speed)
+            if (p.playbackParameters.speed != speed) {
+                p.playbackParameters = PlaybackParameters(speed)
+            }
             p.playWhenReady = true
         }
+        _reportPlaybackInfo()
     }
 
     // local-only: the sender self-syncs from its next /playback-info poll
@@ -272,7 +281,9 @@ class AirPlayVideoPlayer(private val context: Context) {
 
     // local speed toggle: unlike setRate it must not resume a paused player
     fun setSpeed(speed: Float) = mainHandler.post {
-        player?.playbackParameters = PlaybackParameters(speed.coerceAtLeast(0.1f))
+        val p = player ?: return@post
+        p.playbackParameters = PlaybackParameters(speed.coerceAtLeast(0.1f))
+        _reportPlaybackInfo()
     }
 
     // linear, unity unless sender volume isn't synced to receiver
@@ -599,6 +610,13 @@ class AirPlayVideoPlayer(private val context: Context) {
                     BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MS,
                 )
                 .build()
+
+        // LiteCast: AirPlay senders often emit /rate?value=1.0 when resuming from pause;
+        // preserve TV-configured speed on resume, while honoring explicit 1.0 resets while playing.
+        internal fun resolveAirPlayRateSpeed(requestedRate: Float, wasPlaying: Boolean, currentSpeed: Float): Float {
+            val target = requestedRate.coerceAtLeast(0.1f)
+            return if (target == 1f && !wasPlaying && currentSpeed != 1f) currentSpeed else target
+        }
 
         // A manifest can advertise video for which this TV has no decoder.
         internal fun isAudioOnly(tracks: Tracks): Boolean =

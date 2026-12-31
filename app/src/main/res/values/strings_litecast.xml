@@ -74,6 +74,8 @@
     <string name="lc_key_back">Back</string>
     <string name="lc_key_seek">Seek (hold to speed up)</string>
     <string name="lc_key_pause">Play / pause</string>
+    <string name="lc_key_speed">Speed</string>
+    <string name="lc_speed_hud_hint">↑ Cycle · Hold 1.0x</string>
     <string name="lc_key_exit">Exit</string>
     <string name="lc_key_tracks_menu">↓ / Menu</string>
     <string name="lc_key_audio_subtitles">Audio / subtitles</string>

@@ -89,7 +89,7 @@ Open LiteCast once. For casts to pop up while you are watching something else, a
 
 ## Remote
 
-- Video: ←/→ seek (hold to accelerate), OK play/pause, ↑/↓ show progress, Back hide bar / exit
+- Video: ←/→ seek (hold to accelerate), OK play/pause, ↑ cycle speed (hold for 1.0x), ↓/Menu audio & subtitles or show progress, Back hide bar / exit
 - Mirroring: Back twice disconnects
 - Music: Back exits the screen (AirPlay music keeps playing in the background; DLNA audio stops); play/pause and track controls stay on the phone
 
@@ -123,7 +123,7 @@ LiteCast changes no system settings and disables nothing, so uninstalling restor
 - **Is the picture compressed?** Mirroring sends the phone's screen as live video, a little softer than an HDMI cable; with a video app's cast button the TV plays the original stream, at the quality the app allows.
 - **4K and HDR?** If the app hands over a 4K stream and the TV can decode it, it plays in 4K; HDR depends on the video and the TV. For mirroring, 1080p is recommended.
 - **Gaming?** Mirroring has a little latency: fine for video and photos, not for fast games. The frame-rate cap (60 by default) is in Settings → Advanced.
-- **Playback speed, portrait videos?** Speed control isn't there yet. Portrait videos keep black bars on a landscape TV.
+- **Playback speed, portrait videos?** On-demand videos support speed control via the remote (press ↑ to cycle 1.0x–3.0x and 0.25x/0.5x, hold ↑ to reset to 1.0x) and via DLNA / AirPlay from the phone (disabled for live streams). Portrait videos keep black bars on a landscape TV.
 - **One app's casts drop after a while, or it doesn't list LiteCast**: some apps only cast to their own TV apps or block third-party receivers. Try mirroring, and tell us which app.
 - **Security**: no account, no data collected. LiteCast only asks for network and local discovery, start at boot, display over other apps (to pop up a cast), a foreground service with its notification (to wait in the background) and keeping the screen on while casting; no storage, camera, microphone, contacts or location. Casting protocols have no password (AirPlay can require a PIN in settings), so use it on your home network only.
 - **Feedback**: open Feedback → Diagnostic report on the TV. Photograph each page and include what you did before the problem. The report includes the TV brand, model, Android version and LiteCast version. [Open a GitHub issue](https://github.com/Jaqennn/LiteCast/issues/new?template=bug.yml) or send the photos to the LiteCast author in a private message on social media.

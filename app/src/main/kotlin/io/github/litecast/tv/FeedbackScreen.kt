@@ -246,12 +246,12 @@ internal fun FeedbackContent(
                 Modifier
                     .fillMaxWidth()
                     .padding(vertical = 12.dp),
-                horizontalArrangement = Arrangement.spacedBy(20.dp),
+                horizontalArrangement = Arrangement.spacedBy(14.dp),
             ) {
-                DeviceField(stringResource(R.string.lc_feedback_brand), info.brand, Modifier.weight(1f))
+                DeviceField(stringResource(R.string.lc_feedback_brand), info.brand, Modifier.weight(0.9f))
                 DeviceField(stringResource(R.string.lc_feedback_model), info.model, Modifier.weight(1.2f))
                 DeviceField(stringResource(R.string.lc_feedback_android), info.android, Modifier.weight(0.9f))
-                DeviceField(stringResource(R.string.lc_feedback_version), info.app, Modifier.weight(0.7f))
+                DeviceField(stringResource(R.string.lc_feedback_version), info.app, Modifier.weight(1.0f))
             }
 
             Box(Modifier.fillMaxWidth().height(1.dp).background(Tv.Stroke))

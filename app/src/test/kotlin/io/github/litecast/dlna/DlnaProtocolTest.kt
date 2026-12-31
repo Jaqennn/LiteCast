@@ -185,5 +185,9 @@ class DlnaProtocolTest {
         assertTrue(xml.contains("<UDN>uuid:uuid-1</UDN>"))
         for (s in Dlna.SERVICES) assertTrue(xml.contains("<controlURL>/control/$s</controlURL>"))
         assertTrue(Dlna.scpd(Dlna.AV).contains("<name>SetAVTransportURI</name>"))
+        val avScpd = Dlna.scpd(Dlna.AV)
+        for (speed in listOf("1/4", "1/2", "3/4", "1", "5/4", "3/2", "2", "3")) {
+            assertTrue("missing speed $speed", avScpd.contains("<allowedValue>$speed</allowedValue>"))
+        }
     }
 }

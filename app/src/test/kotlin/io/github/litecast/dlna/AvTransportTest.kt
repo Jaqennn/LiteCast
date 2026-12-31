@@ -237,11 +237,20 @@ class AvTransportTest {
     fun speedParsing() {
         assertEquals(1f, AvTransport.parseSpeed(null))
         assertEquals(1f, AvTransport.parseSpeed(""))
+        assertEquals(0.25f, AvTransport.parseSpeed("1/4"))
         assertEquals(1.5f, AvTransport.parseSpeed("3/2"))
         assertEquals(2f, AvTransport.parseSpeed("2"))
+        assertEquals(3f, AvTransport.parseSpeed("3"))
         assertEquals(1f, AvTransport.parseSpeed("1/0"))
         assertEquals(1f, AvTransport.parseSpeed("fast"))
+        assertEquals("1/4", AvTransport.speedProtocol(0.25f))
+        assertEquals("1/2", AvTransport.speedProtocol(0.5f))
+        assertEquals("3/4", AvTransport.speedProtocol(0.75f))
+        assertEquals("1", AvTransport.speedProtocol(1f))
+        assertEquals("5/4", AvTransport.speedProtocol(1.25f))
         assertEquals("3/2", AvTransport.speedProtocol(1.5f))
+        assertEquals("2", AvTransport.speedProtocol(2f))
+        assertEquals("3", AvTransport.speedProtocol(3f))
     }
 
     @Test
@@ -252,6 +261,50 @@ class AvTransportTest {
         av.onSnapshot(AvTransport.Snapshot(playWhenReady = true, ready = true, speed = 2f))
         av.action("Play", mapOf("Speed" to "1"))
         assertEquals("speed:1.0", host.calls.last())
+    }
+
+    @Test
+    fun resumeFromPauseWithDefaultSpeedPreservesTvSpeed() {
+        setUri()
+        av.action("Play", mapOf("Speed" to "1"))
+        av.onSnapshot(AvTransport.Snapshot(playWhenReady = true, ready = true, speed = 1.5f))
+        // Paused by phone, then resumed with default Speed=1: preserve 1.5x.
+        av.action("Pause", emptyMap())
+        av.onSnapshot(AvTransport.Snapshot(playWhenReady = false, ready = true, speed = 1.5f))
+        val callsBeforePhoneResume = host.calls.size
+        av.action("Play", mapOf("Speed" to "1"))
+        assertEquals(listOf("playing:true"), host.calls.drop(callsBeforePhoneResume))
+
+        // Paused locally on TV (playWhenReady=false while desiredPlay remained true): preserve 1.5x too.
+        av.onSnapshot(AvTransport.Snapshot(playWhenReady = false, ready = true, speed = 1.5f))
+        val callsBeforeLocalResume = host.calls.size
+        av.action("Play", mapOf("Speed" to "1"))
+        assertEquals(listOf("playing:true"), host.calls.drop(callsBeforeLocalResume))
+
+        // Explicit non-1.0 speed while paused is still applied.
+        av.onSnapshot(AvTransport.Snapshot(playWhenReady = false, ready = true, speed = 1.5f))
+        av.action("Play", mapOf("Speed" to "3"))
+        assertEquals("speed:3.0", host.calls.last())
+    }
+
+    @Test
+    fun speedSnapshotChangePublishesGenaEventAndUpdatesCurrentSpeed() {
+        setUri()
+        av.action("Play", mapOf("Speed" to "1"))
+        av.onSnapshot(AvTransport.Snapshot(playWhenReady = true, ready = true, speed = 1f))
+        val changesBefore = changes
+        av.onSnapshot(AvTransport.Snapshot(playWhenReady = true, ready = true, speed = 3f))
+        assertEquals(changesBefore + 1, changes)
+        assertEquals("3", av.action("GetTransportInfo", emptyMap())["CurrentSpeed"])
+        assertEquals("3", av.eventValues()["TransportPlaySpeed"])
+
+        // Same speed on next tick must not spam events.
+        av.onSnapshot(AvTransport.Snapshot(playWhenReady = true, ready = true, speed = 3f))
+        assertEquals(changesBefore + 1, changes)
+
+        av.onSnapshot(AvTransport.Snapshot(playWhenReady = true, ready = true, speed = 0.25f))
+        assertEquals(changesBefore + 2, changes)
+        assertEquals("1/4", av.action("GetTransportInfo", emptyMap())["CurrentSpeed"])
     }
 
     @Test

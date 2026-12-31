@@ -163,4 +163,25 @@ class FeedbackScreenTest {
         compose.onNodeWithText("暂无故障记录 · 当前投屏日志").assertIsDisplayed()
         compose.onNodeWithText("mirror.gate.open", substring = true).assertIsDisplayed()
     }
+
+    @Test
+    fun dateHotfixVersionAndDeviceFieldsDisplayTogether() {
+        val dateVersionInfo = sampleInfo.copy(app = "2026.12.29.2")
+        compose.setContent {
+            LiteCastTheme {
+                FeedbackContent(
+                    info = dateVersionInfo,
+                    report = null,
+                    liveTrace = "",
+                    onOpenQr = {},
+                    onBack = {},
+                )
+            }
+        }
+
+        compose.onNodeWithText("Sony").assertIsDisplayed()
+        compose.onNodeWithText("BRAVIA 4K GB ATV3").assertIsDisplayed()
+        compose.onNodeWithText("Android 8.0").assertIsDisplayed()
+        compose.onNodeWithText("2026.12.29.2").assertIsDisplayed()
+    }
 }

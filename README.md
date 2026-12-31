@@ -172,7 +172,7 @@ adb shell am start -n io.github.litecast/io.github.litecast.tv.HomeActivity
 
 | 场景 | 按键 |
 |---|---|
-| 视频 | ← → 快退 / 快进（按住越按越快）· OK 播放 / 暂停 · ↑ ↓ 显示进度 · 返回：收起进度条 / 退出播放 |
+| 视频 | ← → 快退 / 快进（按住越按越快）· OK 播放 / 暂停 · ↑ 短按切倍速 / 长按 1.0x · ↓ / 菜单 音轨 / 字幕或显示进度 · 返回：收起进度条 / 退出播放 |
 | 屏幕镜像 | 连按两次返回：断开镜像 |
 | 音乐 | 返回：退出页面（AirPlay 音乐在后台继续播放，DLNA 音频停止）· 暂停与切歌由手机端控制 |
 
@@ -252,7 +252,7 @@ adb shell am start -n io.github.litecast/io.github.litecast.tv.HomeActivity
 
 **投屏了但电视没反应** — 看「第一次使用」第 2 步，开「显示在其他应用上层」，或者打开轻投点「回到投屏」。
 
-**投屏清晰度不高** — 清晰度是 App 决定的（见「能投什么」最后一段）。B 站更高的清晰度要用它的「官方投屏」（接收端是电视上的「云视听小电视」）。播放时按遥控器 ↑，左上角会显示实际清晰度（如「1080P」「4K」）。
+**投屏清晰度不高** — 清晰度是 App 决定的（见「能投什么」最后一段）。B 站更高的清晰度要用它的「官方投屏」（接收端是电视上的「云视听小电视」）。播放时按遥控器 OK 或 ↓，左上角会显示实际清晰度（如「1080P」「4K」）。
 
 **画质会压缩吗？** — 屏幕镜像是把手机屏幕实时压成视频再发过来，比 HDMI 线直连糊一点；视频 App 投屏是电视直接播放原视频，清晰度由 App 决定。
 
@@ -260,7 +260,7 @@ adb shell am start -n io.github.litecast/io.github.litecast.tv.HomeActivity
 
 **能投屏打游戏吗？** — 屏幕镜像有一点延迟，看视频、看照片没问题，节奏快的游戏不合适。最高帧率默认 60，在 设置 → 高级设置 里能改。
 
-**能倍速播放吗？竖屏视频能铺满吗？** — 倍速还不支持。竖屏视频放在横着的电视上，两边会留黑边，铺不满。
+**能倍速播放吗？竖屏视频能铺满吗？** — 点播视频支持倍速播放：遥控器短按 ↑ 循环切换 1.0x～3.0x 及 0.25x / 0.5x，长按 ↑ 复原 1.0x，也支持手机端 DLNA / AirPlay 调速（直播禁用倍速）。竖屏视频放在横着的电视上，两边会留黑边，铺不满。
 
 **某个 App 投过来一会儿就断，或者列表里没有轻投** — 有的 App 只认自家的电视端，或者限制了第三方接收端。可以改用屏幕镜像，也欢迎 [反馈](#反馈) 是哪个 App。
 
@@ -335,9 +335,9 @@ cd LiteCast
 
 为了支持 Android 5.x，Compose 停在 1.9（BOM 2025.11.01）、Media3 停在 1.8：这两个库更新的版本要求 Android 6.0。升级它们之前先确认 minSdk 还是 21。
 
-**发布新版本** 请遵循 [发版规范](AGENTS.md)。功能提交在 `main` 上通过完整 Build 检查后，递增 `app/build.gradle.kts` 的 `versionCode` 和 `versionName`，在 [CHANGELOG.md](CHANGELOG.md) 顶部按模板增加 `## x.y.z` 中文段落。用 `python3 tools/extract_changelog.py CHANGELOG.md x.y.z <versionCode>` 预览发布说明，然后以 `release: x.y.z` 为提交标题推送到 `main`。不要提前创建或推送标签。
+**发布新版本** 请遵循 [发版规范](AGENTS.md)。功能提交在 `main` 上通过完整 Build 检查后，在 `app/build.gradle.kts` 更新日期版本号（`versionName` 为 `YYYY.MM.DD`，如 `"2026.12.29"`，当天热修 `"2026.12.29.2"`；`versionCode` 为 9 位 `YYYYMMDDN`，如 `202612291`），并在 [CHANGELOG.md](CHANGELOG.md) 顶部按模板增加 `## 2026.12.29` 中文段落。用 `python3 tools/extract_changelog.py CHANGELOG.md 2026.12.29 202612291` 预览发布说明，然后以 `release: 2026.12.29` 为提交标题推送到 `main`。不要提前创建或推送标签。
 
-发版提交再次通过 Build 后，Release 工作流会提取更新日志、运行测试、签名打包、核对证书指纹，并自动创建 `vx.y.z` 标签和 GitHub Release。每个版本都提供 `LiteCast.apk` 和对应的 SHA-256，方便使用固定下载链接。签名密钥保存在仓库的加密 Secrets 里（`KEYSTORE_BASE64` 是 `base64 -w0 litecast-release.jks` 的输出，另外三个是 `KEYSTORE_PASSWORD`、`KEY_ALIAS`、`KEY_PASSWORD`）。在 Actions → Release → Run workflow 勾选 dry run 可只做打包检查。发布后，另行更新蓝奏云「轻投LiteCast」文件夹中的备用安装包。
+发版提交再次通过 Build 后，Release 工作流会提取更新日志、运行测试、签名打包、核对证书指纹，并自动创建 `v2026.12.29` 标签和 GitHub Release。每个版本都提供 `LiteCast.apk` 和对应的 SHA-256，方便使用固定下载链接。签名密钥保存在仓库的加密 Secrets 里（`KEYSTORE_BASE64` 是 `base64 -w0 litecast-release.jks` 的输出，另外三个是 `KEYSTORE_PASSWORD`、`KEY_ALIAS`、`KEY_PASSWORD`）。在 Actions → Release → Run workflow 勾选 dry run 可只做打包检查。发布后，另行更新蓝奏云「轻投LiteCast」文件夹中的备用安装包。
 
 在自己电脑上打包：在 `local.properties` 里写上
 

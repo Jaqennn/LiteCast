@@ -62,14 +62,18 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.onPreviewKeyEvent
@@ -95,7 +99,13 @@ import io.github.jqssun.airplay.service.AirPlayService
 import io.github.jqssun.airplay.service.VideoPlaybackInfo
 import io.github.jqssun.airplay.ui.VideoSurfaceView
 import io.github.litecast.diagnostics.Diagnostics
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import java.util.Locale
+import kotlin.math.abs
+import kotlin.math.round
 
 /**
  * Full-screen player that the service pops up for a real session (mirroring, a pushed video,
@@ -394,16 +404,47 @@ private fun VideoView(
     val dlnaMusic = source == AirPlayService.VideoSource.DLNA && tracks.audioOnly && error == null
 
     var overlayUntil by remember { mutableLongStateOf(0L) }
+    var speedHudUntil by remember { mutableLongStateOf(0L) }
     var now by remember { mutableLongStateOf(SystemClock.elapsedRealtime()) }
     var seekTarget by remember { mutableStateOf<Long?>(null) }
     var lastSeekAt by remember { mutableLongStateOf(0L) }
     var trackMenuOpen by remember { mutableStateOf(false) }
     var suppressDownKeyUp by remember { mutableStateOf(false) }
     var suppressMenuKeyUp by remember { mutableStateOf(false) }
+    var speedCommittedAt by remember { mutableLongStateOf(0L) }
+    val latestInfo = rememberUpdatedState(info)
+    val scope = rememberCoroutineScope()
     val focus = remember { FocusRequester() }
+    val speedController = remember(svc, scope) {
+        SpeedUpKeyController(
+            scope = scope,
+            clock = SystemClock::elapsedRealtime,
+            currentSpeed = { latestInfo.value.speed },
+            onHudShow = { _, hudUntil ->
+                overlayUntil = 0L
+                speedHudUntil = hudUntil
+            },
+            onCommitSpeed = { target, committedAt ->
+                speedCommittedAt = committedAt
+                svc.setVideoSpeed(target)
+            },
+        )
+    }
 
-    fun showOverlay(ms: Long = 4000) { overlayUntil = SystemClock.elapsedRealtime() + ms }
+    fun dismissSpeedHud() {
+        speedHudUntil = 0L
+        speedController.cancelPress()
+    }
+    fun resetSpeedControls() {
+        speedHudUntil = 0L
+        speedController.reset()
+    }
+    fun showOverlay(ms: Long = 4000) {
+        dismissSpeedHud()
+        overlayUntil = SystemClock.elapsedRealtime() + ms
+    }
     LaunchedEffect(sequence) {
+        resetSpeedControls()
         showOverlay(5000)
         seekTarget = null
         trackMenuOpen = false
@@ -411,21 +452,36 @@ private fun VideoView(
     LaunchedEffect(tracks.hasSelectableMenu, error) {
         if (!tracks.hasSelectableMenu || error != null) trackMenuOpen = false
     }
+    LaunchedEffect(info.live, error) {
+        if (info.live || error != null) resetSpeedControls()
+    }
     LaunchedEffect(Unit) {
         while (true) {
             now = SystemClock.elapsedRealtime()
             if (seekTarget != null && now - lastSeekAt > 1200) seekTarget = null
+            val targetSpeed = speedController.pendingSpeed
+            if (targetSpeed != null && !speedController.isDebounceActive &&
+                (abs(latestInfo.value.speed - targetSpeed) < 0.01f || now - speedCommittedAt > 600)
+            ) {
+                speedController.clearPending()
+            }
             delay(200)
         }
     }
-    val overlayVisible = !trackMenuOpen && (now < overlayUntil || !info.playing || error != null || seekTarget != null)
+    val displayedSpeed = speedController.pendingSpeed ?: info.speed
+    val speedHudVisible = !trackMenuOpen && !info.live && error == null && now < speedHudUntil
+    val overlayVisible = !trackMenuOpen && !speedHudVisible && (now < overlayUntil || !info.playing || error != null || seekTarget != null)
 
     BackHandler {
         when {
             dlnaMusic -> onFinish()
             trackMenuOpen -> trackMenuOpen = false
             overlayVisible && info.playing && error == null -> overlayUntil = 0L
-            else -> { svc.stopVideoPlayback(); onFinish() }
+            else -> {
+                resetSpeedControls()
+                svc.stopVideoPlayback()
+                onFinish()
+            }
         }
     }
 
@@ -449,6 +505,12 @@ private fun VideoView(
                 val native = event.nativeKeyEvent
                 if (event.type == KeyEventType.KeyUp) {
                     when (native.keyCode) {
+                        KeyEvent.KEYCODE_DPAD_UP -> {
+                            val allowShortPress = !trackMenuOpen && !info.live && error == null
+                            if (speedController.onKeyUp(allowShortPress = allowShortPress)) {
+                                return@onPreviewKeyEvent true
+                            }
+                        }
                         KeyEvent.KEYCODE_DPAD_DOWN -> if (suppressDownKeyUp) {
                             suppressDownKeyUp = false
                             return@onPreviewKeyEvent true
@@ -496,10 +558,11 @@ private fun VideoView(
                     }
                     KeyEvent.KEYCODE_MEDIA_PLAY -> { svc.setVideoPlaying(true); showOverlay(); true }
                     KeyEvent.KEYCODE_MEDIA_PAUSE -> { svc.setVideoPlaying(false); showOverlay(); true }
-                    KeyEvent.KEYCODE_MEDIA_STOP -> { svc.stopVideoPlayback(); onFinish(); true }
+                    KeyEvent.KEYCODE_MEDIA_STOP -> { resetSpeedControls(); svc.stopVideoPlayback(); onFinish(); true }
                     KeyEvent.KEYCODE_DPAD_DOWN, KeyEvent.KEYCODE_MENU -> {
                         if (tracks.hasSelectableMenu && error == null) {
                             if (native.repeatCount == 0) {
+                                dismissSpeedHud()
                                 trackMenuOpen = true
                                 overlayUntil = 0L
                                 if (native.keyCode == KeyEvent.KEYCODE_DPAD_DOWN) suppressDownKeyUp = true
@@ -510,7 +573,15 @@ private fun VideoView(
                         }
                         true
                     }
-                    KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_INFO -> { showOverlay(); true }
+                    KeyEvent.KEYCODE_DPAD_UP -> {
+                        if (info.live || error != null) {
+                            showOverlay()
+                        } else {
+                            speedController.onKeyDown(native.repeatCount)
+                        }
+                        true
+                    }
+                    KeyEvent.KEYCODE_INFO -> { showOverlay(); true }
                     else -> false
                 }
             },
@@ -552,7 +623,19 @@ private fun VideoView(
                 seekTarget = seekTarget,
                 quality = size?.let { (w, h) -> qualityLabel(w, h) },
                 hasTrackMenu = tracks.hasSelectableMenu,
+                speed = displayedSpeed,
             )
+        }
+
+        AnimatedVisibility(
+            visible = speedHudVisible,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .padding(top = 32.dp, start = 48.dp, end = 48.dp),
+        ) {
+            SpeedHudOverlay(currentSpeed = displayedSpeed)
         }
 
         if (trackMenuOpen && error == null) {
@@ -595,6 +678,186 @@ internal fun qualityLabel(width: Int, height: Int): String? {
     }
 }
 
+internal val VIDEO_SPEED_STEPS = listOf(1.0f, 1.25f, 1.5f, 2.0f, 3.0f, 0.25f, 0.5f)
+private val VIDEO_SPEED_STEPS_SORTED = VIDEO_SPEED_STEPS.sorted()
+private const val SPEED_FAST_GROUP_END = 3.0f
+internal const val SPEED_DEBOUNCE_MS = 150L
+internal const val SPEED_LONG_PRESS_MS = 450L
+internal const val SPEED_HUD_DURATION_MS = 2000L
+private const val KEY_UP = "↑"
+
+internal class SpeedUpKeyController(
+    private val scope: CoroutineScope,
+    private val clock: () -> Long,
+    private val currentSpeed: () -> Float,
+    private val onHudShow: (speed: Float, hudUntilMs: Long) -> Unit,
+    private val onCommitSpeed: (speed: Float, committedAtMs: Long) -> Unit,
+) {
+    var pendingSpeed by mutableStateOf<Float?>(null)
+        private set
+    private var pressActive = false
+    private var longPressFired = false
+    private var longPressJob: Job? = null
+    private var debounceJob: Job? = null
+
+    val isDebounceActive: Boolean
+        get() = debounceJob?.isActive == true
+
+    fun onKeyDown(repeatCount: Int) {
+        if (repeatCount != 0) return
+        pressActive = true
+        longPressFired = false
+        longPressJob?.cancel()
+        longPressJob = scope.launch {
+            delay(SPEED_LONG_PRESS_MS)
+            longPressFired = true
+            longPressJob = null
+            debounceJob?.cancel()
+            debounceJob = null
+            val now = clock()
+            pendingSpeed = 1.0f
+            onCommitSpeed(1.0f, now)
+            onHudShow(1.0f, now + SPEED_HUD_DURATION_MS)
+        }
+    }
+
+    fun onKeyUp(allowShortPress: Boolean = true): Boolean {
+        longPressJob?.cancel()
+        longPressJob = null
+        if (!pressActive) return false
+        val wasLongPress = longPressFired
+        pressActive = false
+        longPressFired = false
+        if (!wasLongPress && allowShortPress) {
+            val next = nextVideoSpeed(pendingSpeed ?: currentSpeed())
+            val now = clock()
+            pendingSpeed = next
+            onHudShow(next, now + SPEED_HUD_DURATION_MS)
+            debounceJob?.cancel()
+            debounceJob = scope.launch {
+                delay(SPEED_DEBOUNCE_MS)
+                debounceJob = null
+                onCommitSpeed(next, clock())
+            }
+        }
+        return true
+    }
+
+    fun clearPending() {
+        pendingSpeed = null
+    }
+
+    fun cancelPress() {
+        longPressJob?.cancel()
+        longPressJob = null
+        pressActive = false
+        longPressFired = false
+    }
+
+    fun reset() {
+        cancelPress()
+        debounceJob?.cancel()
+        debounceJob = null
+        pendingSpeed = null
+    }
+}
+
+internal fun isNormalSpeed(speed: Float): Boolean = abs(speed - 1.0f) < 0.01f
+
+internal fun nextVideoSpeed(current: Float): Float {
+    val exactIndex = VIDEO_SPEED_STEPS.indexOfFirst { abs(it - current) < 0.01f }
+    if (exactIndex >= 0) return VIDEO_SPEED_STEPS[(exactIndex + 1) % VIDEO_SPEED_STEPS.size]
+    return VIDEO_SPEED_STEPS_SORTED.firstOrNull { it > current + 0.01f } ?: VIDEO_SPEED_STEPS_SORTED.first()
+}
+
+internal fun formatSpeed(speed: Float): String {
+    val hundredths = round(speed * 100f).toInt()
+    val number = if (hundredths % 10 == 0) {
+        String.format(Locale.US, "%.1f", hundredths / 100f)
+    } else {
+        String.format(Locale.US, "%.2f", hundredths / 100f)
+    }
+    return "${number}x"
+}
+
+@Composable
+internal fun SpeedHudOverlay(currentSpeed: Float, modifier: Modifier = Modifier) {
+    Column(
+        modifier = modifier.testTag("speed-hud"),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        Row(
+            modifier = Modifier
+                .clip(RoundedCornerShape(50))
+                .background(Color(0xE6151A22))
+                .border(1.dp, Tv.Stroke, RoundedCornerShape(50))
+                .padding(horizontal = 7.dp, vertical = 5.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(3.dp),
+        ) {
+            VIDEO_SPEED_STEPS.forEach { step ->
+                val active = abs(step - currentSpeed) < 0.01f
+                Box(
+                    modifier = Modifier
+                        .widthIn(min = 58.dp)
+                        .height(32.dp)
+                        .clip(RoundedCornerShape(50))
+                        .then(
+                            if (active) {
+                                Modifier
+                                    .background(Color(0x2B67C7A1))
+                                    .border(1.dp, Color(0x6B67C7A1), RoundedCornerShape(50))
+                            } else {
+                                Modifier
+                            }
+                        )
+                        .padding(horizontal = 12.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = formatSpeed(step),
+                        style = if (active) {
+                            Tv.Label.copy(
+                                color = Tv.Accent,
+                                fontWeight = FontWeight.SemiBold,
+                                fontFeatureSettings = "tnum",
+                            )
+                        } else {
+                            Tv.Caption.copy(
+                                color = Color(0xFF9CA7B2),
+                                fontWeight = FontWeight.Medium,
+                                fontFeatureSettings = "tnum",
+                            )
+                        },
+                    )
+                }
+                if (step == SPEED_FAST_GROUP_END) {
+                    Box(
+                        Modifier
+                            .padding(horizontal = 3.dp)
+                            .width(1.dp)
+                            .height(14.dp)
+                            .background(Color(0x21FFFFFF))
+                    )
+                }
+            }
+        }
+        Spacer(Modifier.height(8.dp))
+        Text(
+            text = stringResource(R.string.lc_speed_hud_hint),
+            style = Tv.Caption.copy(
+                fontSize = 13.sp,
+                color = Tv.TextSecondary,
+                shadow = Shadow(
+                    color = Color(0xE6000000),
+                    offset = Offset(0f, 1f),
+                    blurRadius = 6f,
+                ),
+            ),
+        )
+    }
+}
+
 @Composable
 internal fun VideoOverlay(
     title: String,
@@ -603,6 +866,7 @@ internal fun VideoOverlay(
     seekTarget: Long?,
     quality: String? = null,
     hasTrackMenu: Boolean = false,
+    speed: Float = info.speed,
 ) {
     Box(Modifier.fillMaxSize()) {
         // top: title
@@ -618,6 +882,10 @@ internal fun VideoOverlay(
                 if (quality != null) {
                     Spacer(Modifier.width(8.dp))
                     QualityChip(quality)
+                }
+                if (!info.live && !isNormalSpeed(speed)) {
+                    Spacer(Modifier.width(8.dp))
+                    SpeedChip(formatSpeed(speed))
                 }
                 Spacer(Modifier.width(14.dp))
                 Text(title.ifEmpty { " " }, style = Tv.Title, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -658,6 +926,7 @@ internal fun VideoOverlay(
                 listOfNotNull(
                     if (info.seekable) KEY_LEFT_RIGHT to stringResource(R.string.lc_key_seek) else null,
                     stringResource(R.string.lc_key_ok) to stringResource(R.string.lc_key_pause),
+                    if (!info.live) KEY_UP to stringResource(R.string.lc_key_speed) else null,
                     if (hasTrackMenu) stringResource(R.string.lc_key_tracks_menu) to stringResource(R.string.lc_key_audio_subtitles) else null,
                     stringResource(R.string.lc_key_back) to stringResource(R.string.lc_key_exit),
                 )
@@ -901,6 +1170,27 @@ private fun QualityChip(text: String) {
     Box(
         Modifier.clip(RoundedCornerShape(8.dp)).background(Color(0x26FFFFFF)).padding(horizontal = 10.dp, vertical = 4.dp)
     ) { Text(text, style = Tv.Caption.copy(color = Tv.TextPrimary, fontWeight = FontWeight.SemiBold)) }
+}
+
+@Composable
+private fun SpeedChip(text: String) {
+    val shape = RoundedCornerShape(8.dp)
+    Box(
+        Modifier
+            .clip(shape)
+            .background(Color(0x2467C7A1))
+            .border(1.dp, Color(0x6B67C7A1), shape)
+            .padding(horizontal = 10.dp, vertical = 4.dp)
+    ) {
+        Text(
+            text,
+            style = Tv.Caption.copy(
+                color = Tv.Accent,
+                fontWeight = FontWeight.SemiBold,
+                fontFeatureSettings = "tnum",
+            ),
+        )
+    }
 }
 
 @Composable

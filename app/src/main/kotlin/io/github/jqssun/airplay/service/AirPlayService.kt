@@ -148,6 +148,7 @@ open class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener
     private var _dlnaUri = ""
     private var _dlnaTitle = ""
     private var _dlnaMime = ""
+    private var _dlnaSpeed = 1f
     private var _dlnaRetries = 0
     private var _dlnaProbed = false
     private var _dlnaPlayingSince = 0L
@@ -1572,7 +1573,9 @@ open class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener
     }
 
     fun setVideoSpeed(speed: Float) {
-        airPlayVideoPlayer.setSpeed(speed)
+        val clamped = speed.coerceAtLeast(0.1f)
+        if (_isDlnaActive()) _dlnaSpeed = clamped
+        airPlayVideoPlayer.setSpeed(clamped)
     }
 
     fun setVideoSkipSilence(enabled: Boolean) {
@@ -2526,16 +2529,23 @@ open class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener
             _mainHandler.post { if (_isDlnaActive()) airPlayVideoPlayer.scrub(positionMs / 1000f) }
         }
         override fun dlnaSetSpeed(speed: Float) {
-            _mainHandler.post { if (_isDlnaActive()) airPlayVideoPlayer.setSpeed(speed) }
+            _mainHandler.post {
+                if (_isDlnaActive()) {
+                    val clamped = speed.coerceAtLeast(0.1f)
+                    _dlnaSpeed = clamped
+                    airPlayVideoPlayer.setSpeed(clamped)
+                }
+            }
         }
     }
 
-    private fun _dlnaOptions(playWhenReady: Boolean) = PlayOptions(
+    private fun _dlnaOptions(playWhenReady: Boolean, speed: Float = 1f) = PlayOptions(
         mimeType = _dlnaMime.ifEmpty { null },
         userAgent = MediaProbe.USER_AGENT,
         title = _dlnaTitle,
         liveTargetOffsetMs = DLNA_LIVE_OFFSET_MS,
         playWhenReady = playWhenReady,
+        speed = speed,
     )
 
     private fun _startDlnaPlayback(uri: String, title: String, mime: String, autoPlay: Boolean, loadId: Long = -1L) {
@@ -2554,6 +2564,7 @@ open class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener
         _dlnaTitle = title
         _dlnaMediaMetadata.value = null
         _dlnaMime = mime
+        _dlnaSpeed = 1f
         _dlnaRetries = 0
         _dlnaProbed = false
         _dlnaFailing = false
@@ -2608,6 +2619,7 @@ open class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener
 
     private fun _releaseDlnaSession() {
         _dlnaMediaMetadata.value = null
+        _dlnaSpeed = 1f
         _mainHandler.removeCallbacks(_dlnaRetry)
         _mainHandler.removeCallbacks(_dlnaFailEnd)
         _dlnaFailing = false
@@ -2665,7 +2677,8 @@ open class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener
         if (!_isDlnaActive()) return
         val info = _videoPlaybackInfo.value
         val resumeAt = if (info.durationMs > 0) info.positionMs / 1000f else 0f
-        airPlayVideoPlayer.play(_dlnaUri, resumeAt, _dlnaOptions(playWhenReady = true))
+        val resumeSpeed = if (info.live) 1f else _dlnaSpeed
+        airPlayVideoPlayer.play(_dlnaUri, resumeAt, _dlnaOptions(playWhenReady = true, speed = resumeSpeed))
         logDlna("DLNA retry $_dlnaRetries")
     }
 
@@ -2695,7 +2708,8 @@ open class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener
                         _dlnaMime = format.mime()
                         _videoError.value = null
                         logDlna("DLNA format corrected to ${format.kind()}")
-                        airPlayVideoPlayer.play(_dlnaUri, 0f, _dlnaOptions(playWhenReady = true))
+                        val resumeSpeed = if (_videoPlaybackInfo.value.live) 1f else _dlnaSpeed
+                        airPlayVideoPlayer.play(_dlnaUri, 0f, _dlnaOptions(playWhenReady = true, speed = resumeSpeed))
                     }
                     else -> _failDlna(getString(R.string.lc_error_unplayable))
                 }

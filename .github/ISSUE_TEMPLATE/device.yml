@@ -63,7 +63,7 @@ body:
     attributes:
       label: 轻投版本 / LiteCast version
       description: 轻投的 设置 → 关于 里写的版本 / In LiteCast, Settings → About
-      placeholder: "0.2.0"
+      placeholder: "2026.12.29"
   - type: dropdown
     id: result
     attributes:

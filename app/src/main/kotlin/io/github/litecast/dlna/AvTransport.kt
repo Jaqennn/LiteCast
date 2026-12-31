@@ -72,6 +72,7 @@ class AvTransport(
     private var autoPlayArmed = false
     @Volatile private var snapshot = Snapshot()
     private var lastPublishedState = ""
+    private var lastPublishedSpeed = 1f
     private val autoPlay = Runnable { onAutoPlay() }
 
     /** Monotonic token for the current load; callers pass it back so stale callbacks are ignored. */
@@ -84,7 +85,7 @@ class AvTransport(
             if (loadId >= 0L && loadId != this.loadId) return
             snapshot = value
             if (active && value.ready && !everReady) everReady = true
-            if (transportState() != lastPublishedState) changed()
+            if (transportState() != lastPublishedState || value.speed != lastPublishedSpeed) changed()
         }
     }
 
@@ -117,12 +118,18 @@ class AvTransport(
             "SetNextAVTransportURI" -> Unit // playlists are not supported; accept so senders keep going
             "Play" -> {
                 if (currentUri.isEmpty()) throw Dlna.Fault(701, "No media")
+                val wasPaused = active && (!desiredPlay || !snapshot.playWhenReady)
                 autoPlayArmed = false
                 scheduler.cancel(autoPlay)
                 desiredPlay = true
                 if (!active) beginLoad(autoPlay = true) else host.dlnaSetPlaying(true)
                 val speed = parseSpeed(args["Speed"])
-                if (!snapshot.live && (speed != 1f || snapshot.speed != 1f)) host.dlnaSetSpeed(speed)
+                if (!snapshot.live) {
+                    when {
+                        speed != 1f -> host.dlnaSetSpeed(speed)
+                        snapshot.speed != 1f && !wasPaused -> host.dlnaSetSpeed(1f)
+                    }
+                }
             }
             "Pause" -> {
                 if (currentUri.isEmpty()) throw Dlna.Fault(701, "No media")
@@ -281,6 +288,7 @@ class AvTransport(
 
     private fun changed() {
         lastPublishedState = transportState()
+        lastPublishedSpeed = snapshot.speed
         onChanged()
     }
 
@@ -321,7 +329,14 @@ class AvTransport(
         }
 
         fun speedProtocol(speed: Float): String = when (speed) {
-            0.5f -> "1/2"; 0.75f -> "3/4"; 1.25f -> "5/4"; 1.5f -> "3/2"; 2f -> "2"; else -> "1"
+            0.25f -> "1/4"
+            0.5f -> "1/2"
+            0.75f -> "3/4"
+            1.25f -> "5/4"
+            1.5f -> "3/2"
+            2f -> "2"
+            3f -> "3"
+            else -> "1"
         }
     }
 }

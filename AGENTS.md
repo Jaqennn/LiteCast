@@ -6,7 +6,7 @@
 
 - **唯一维护源**：根目录 [`CHANGELOG.md`](CHANGELOG.md) 是中文更新日志与机型适配记录的唯一维护源。
 - **不再维护独立发布说明文件**：不要再新建或修改 `docs/release-notes/<version>.md`（该目录下的历史文件仅作归档保留）。
-- **必须使用中文并按固定结构记录**：每次发版在 `CHANGELOG.md` 顶部新增 `## <x.y.z>` 段落，每项更新按以下三要素写清，重点沉淀实测电视型号与安卓版本信息：
+- **必须使用中文并按固定结构记录**：每次发版在 `CHANGELOG.md` 顶部新增 `## <YYYY.MM.DD>`（当天热修为 `## <YYYY.MM.DD.2>`）段落，每项更新按以下三要素写清，重点沉淀实测电视型号与安卓版本信息：
   - **问题现象**：客观描述复现路径、报错表现或故障断点。
   - **涉及机型与系统**：写明实测电视品牌/型号、芯片或 ABI（如 32 位 `armeabi-v7a`）、Android 版本 / API 级别及实机复测结果（通用改动标明「全机型通用（Android 5.0+）」）。
   - **解决方式**：清晰说明根因与关键技术方案。
@@ -14,16 +14,18 @@
 ## 2. 正式发版流程
 
 1. 确保功能改动提交在 `main` 上已通过 `.github/workflows/build.yml` 全部检查（原生 C/C++ 回归、单元测试、Lint、全 ABI 构建、API 21/22/23/31 模拟器兼容测试）。
-2. 在 [`app/build.gradle.kts`](app/build.gradle.kts) 中同步递增 `versionCode` 并更新 `versionName = "x.y.z"`。
-3. 在 [`CHANGELOG.md`](CHANGELOG.md) 顶部按上述模板写入 `## x.y.z` 中文段落，可用以下命令本地预检提取结果：
+2. 在 [`app/build.gradle.kts`](app/build.gradle.kts) 中按日期版本号规范更新 `versionName` 与 `versionCode`：
+   - `versionName` 采用 `YYYY.MM.DD`（如 `"2026.12.29"`），当天热修依次追加序号（如 `"2026.12.29.2"`）；
+   - `versionCode` 采用 9 位 `YYYYMMDDN`（当天第 `N` 次发版，如 `202612291`、当天热修 `202612292`）。
+3. 在 [`CHANGELOG.md`](CHANGELOG.md) 顶部按上述模板写入 `## 2026.12.29`（热修为 `## 2026.12.29.2`）中文段落，可用以下命令本地预检提取结果：
    ```bash
-   python3 tools/extract_changelog.py CHANGELOG.md x.y.z <versionCode>
+   python3 tools/extract_changelog.py CHANGELOG.md 2026.12.29 202612291
    ```
-4. 以 **`release: x.y.z`** 作为 commit message 提交并推送到 `main`。
-5. **切勿手动提前创建或推送 `vx.y.z` Tag**：
-   - 推送 `release: x.y.z` 到 `main` 会先触发 `build.yml`；
-   - `build.yml` 全绿通过后会自动触发 [`.github/workflows/release.yml`](.github/workflows/release.yml)，由工作流调用 [`tools/extract_changelog.py`](tools/extract_changelog.py) 自动读取 `CHANGELOG.md` 对应中文段落、完成正式签名与证书指纹校验、生成 `SHA-256`、自动创建 `vx.y.z` Tag 并发布挂载 `LiteCast.apk` 的 GitHub Release。
-   - 如果提前手动推送了 `vx.y.z` Tag，`release.yml` 会因检测到 Tag 已存在而主动中止。
+4. 以 **`release: 2026.12.29`**（格式 `release: <versionName>`）作为 commit message 提交并推送到 `main`。
+5. **切勿手动提前创建或推送 `v2026.12.29`（`v<versionName>`）Tag**：
+   - 推送 `release: <versionName>` 到 `main` 会先触发 `build.yml`；
+   - `build.yml` 全绿通过后会自动触发 [`.github/workflows/release.yml`](.github/workflows/release.yml)，由工作流调用 [`tools/extract_changelog.py`](tools/extract_changelog.py) 自动读取 `CHANGELOG.md` 对应中文段落、完成正式签名与证书指纹校验、生成 `SHA-256`、自动创建 `v<versionName>` Tag 并发布挂载 `LiteCast.apk` 的 GitHub Release。
+   - 如果提前手动推送了 `v<versionName>` Tag，`release.yml` 会因检测到 Tag 已存在而主动中止。
 
 ## 3. 代码与测试边界提醒
 

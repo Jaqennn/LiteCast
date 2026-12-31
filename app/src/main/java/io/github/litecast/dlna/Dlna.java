@@ -103,7 +103,7 @@ public final class Dlna {
             String values = switch (n) {
                 case "TransportState" -> "STOPPED,PLAYING,PAUSED_PLAYBACK,TRANSITIONING,NO_MEDIA_PRESENT";
                 case "TransportStatus" -> "OK,ERROR_OCCURRED";
-                case "TransportPlaySpeed" -> "1/2,3/4,1,5/4,3/2,2";
+                case "TransportPlaySpeed" -> "1/4,1/2,3/4,1,5/4,3/2,2,3";
                 case "PlaybackStorageMedium", "PossiblePlaybackStorageMedia" -> "NETWORK";
                 case "RecordStorageMedium", "RecordMediumWriteStatus", "PossibleRecordStorageMedia", "PossibleRecordQualityModes", "CurrentRecordQualityMode" -> "NOT_IMPLEMENTED";
                 case "CurrentPlayMode" -> "NORMAL";

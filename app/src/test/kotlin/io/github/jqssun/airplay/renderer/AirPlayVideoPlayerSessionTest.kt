@@ -94,6 +94,20 @@ class AirPlayVideoPlayerSessionTest {
     }
 
     @Test
+    fun airPlayRateResumePreservesTvSpeedAndExplicitPlayResetHonorsOneX() {
+        // Resuming from pause with /rate?value=1.0 preserves TV-configured speed.
+        assertEquals(1.5f, AirPlayVideoPlayer.resolveAirPlayRateSpeed(1.0f, wasPlaying = false, currentSpeed = 1.5f))
+        assertEquals(0.25f, AirPlayVideoPlayer.resolveAirPlayRateSpeed(1.0f, wasPlaying = false, currentSpeed = 0.25f))
+        // Explicit /rate?value=1.0 while already playing resets to 1.0x.
+        assertEquals(1.0f, AirPlayVideoPlayer.resolveAirPlayRateSpeed(1.0f, wasPlaying = true, currentSpeed = 1.5f))
+        // Non-1.0 rates always apply whether paused or playing.
+        assertEquals(2.0f, AirPlayVideoPlayer.resolveAirPlayRateSpeed(2.0f, wasPlaying = false, currentSpeed = 1.5f))
+        assertEquals(0.5f, AirPlayVideoPlayer.resolveAirPlayRateSpeed(0.5f, wasPlaying = true, currentSpeed = 1.0f))
+        // Minimum floor clamping.
+        assertEquals(0.1f, AirPlayVideoPlayer.resolveAirPlayRateSpeed(0.01f, wasPlaying = true, currentSpeed = 1.0f))
+    }
+
+    @Test
     fun maxFpsPrefBoundsPreventUint8Overflow() {
         assertTrue(Prefs.MAX_FPS.valid(1))
         assertTrue(Prefs.MAX_FPS.valid(60))

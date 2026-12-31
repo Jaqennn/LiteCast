@@ -73,6 +73,8 @@
     <string name="lc_key_back">返回</string>
     <string name="lc_key_seek">快退 / 快进（按住加速）</string>
     <string name="lc_key_pause">播放 / 暂停</string>
+    <string name="lc_key_speed">倍速</string>
+    <string name="lc_speed_hud_hint">↑ 切换 · 长按 1.0x</string>
     <string name="lc_key_exit">退出</string>
     <string name="lc_key_tracks_menu">↓ / 菜单</string>
     <string name="lc_key_audio_subtitles">音轨 / 字幕</string>
